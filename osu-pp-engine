@@ -1,0 +1,4 @@
+#!/usr/bin/env python3
+from osu_tools.cli import run
+from osu_tools.pp_updates import main_pp_engine
+raise SystemExit(run(main_pp_engine))

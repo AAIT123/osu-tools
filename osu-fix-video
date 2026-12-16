@@ -15,8 +15,10 @@
 
 set -euo pipefail
 
-OSU_SONGS="${HOME}/.local/share/osu-wine/osu!/Songs"
+OSU_SONGS="${OSU_SONGS:-$HOME/.local/share/osu-wine/osu!/Songs}"
+OSU_SONGS="${OSU_SONGS/#\~/$HOME}"
 CURRENT_STATE="${OSU_CURRENT_STATE:-$HOME/.cache/osu-current-map}"
+CURRENT_STATE="${CURRENT_STATE/#\~/$HOME}"
 
 osu_running_pid() {
     local pid_dir pid cmdline
@@ -206,7 +208,7 @@ main() {
 
     if [[ ! -d "$OSU_SONGS" ]]; then
         err "Songs folder not found at: $OSU_SONGS"
-        err "Edit the OSU_SONGS variable at the top of the script."
+        err "Set \$OSU_SONGS to your osu! Songs folder."
         exit 1
     fi
 

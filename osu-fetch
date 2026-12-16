@@ -1,0 +1,4 @@
+#!/usr/bin/env python3
+from osu_tools.cli import run
+from osu_tools.fetch import main_fetch
+raise SystemExit(run(main_fetch))

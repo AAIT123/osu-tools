@@ -5,18 +5,18 @@ may have a manual ``mania converts`` tag, but is never relabeled native mania.
 """
 import heapq
 
-from .database import LOVED_STATUS
+from .database import Beatmap, LOVED_STATUS
 
 MODE_NAMES = {0: 'std', 1: 'taiko', 2: 'catch', 3: 'mania'}
 MODE_IDS = {v: k for k, v in MODE_NAMES.items()}
 
 
-def _rank(map_, query, words):
+def _rank_fields(artist, title, difficulty, query, words):
     if not words:
         return 0
-    artist = map_.artist.casefold()
-    title = map_.title.casefold()
-    difficulty = map_.difficulty.casefold()
+    artist = artist.casefold()
+    title = title.casefold()
+    difficulty = difficulty.casefold()
     label = f'{artist} - {title} [{difficulty}]'
     if not all(word in label for word in words):
         return None
@@ -41,7 +41,7 @@ def _rank(map_, query, words):
 
 def search_beatmaps(maps, query='', *, native_mode=None, loved=False,
                     collection_hashes=None, beatmap_id=None, beatmapset_id=None,
-                    limit=20):
+                    limit=20, found_collection_hashes=None):
     """Return (number_matched, <=limit sorted Beatmaps) without retaining all matches.
 
     A collection filter is an exact MD5 membership check; no policy inference,
@@ -61,27 +61,53 @@ def search_beatmaps(maps, query='', *, native_mode=None, loved=False,
 
     def candidates():
         nonlocal total
-        for map_ in maps.values():
-            if native_mode is not None and map_.native_mode != native_mode:
+        # Also accept streamed, decoded JSON dictionaries. Only selected
+        # results become Beatmap objects, keeping peak search memory bounded.
+        rows = maps.values() if hasattr(maps, 'values') else maps
+        for map_ in rows:
+            if isinstance(map_, dict):
+                md5 = map_['md5']
+                mode = map_['native_mode']
+                status = map_['ranked_status']
+                mid = map_['beatmap_id']
+                sid = map_['beatmapset_id']
+                artist = map_['artist']
+                title = map_['title']
+                difficulty = map_['difficulty']
+            else:
+                md5 = map_.md5
+                mode = map_.native_mode
+                status = map_.ranked_status
+                mid = map_.beatmap_id
+                sid = map_.beatmapset_id
+                artist = map_.artist
+                title = map_.title
+                difficulty = map_.difficulty
+            # Track installed members, including those excluded by filters.
+            if (found_collection_hashes is not None and collection_hashes is not None
+                    and md5.lower() in collection_hashes):
+                found_collection_hashes.add(md5.lower())
+            if native_mode is not None and mode != native_mode:
                 continue
-            if loved and map_.ranked_status != LOVED_STATUS:
+            if loved and status != LOVED_STATUS:
                 continue
-            if collection_hashes is not None and map_.md5.lower() not in collection_hashes:
+            if collection_hashes is not None and md5.lower() not in collection_hashes:
                 continue
-            if beatmap_id is not None and map_.beatmap_id != beatmap_id:
+            if beatmap_id is not None and mid != beatmap_id:
                 continue
-            if beatmapset_id is not None and map_.beatmapset_id != beatmapset_id:
+            if beatmapset_id is not None and sid != beatmapset_id:
                 continue
-            rank = _rank(map_, query, words)
+            rank = _rank_fields(artist, title, difficulty, query, words)
             if rank is None:
                 continue
             total += 1
-            key = (rank, map_.artist.casefold(), map_.title.casefold(),
-                   map_.difficulty.casefold(), map_.md5.lower())
+            key = (rank, artist.casefold(), title.casefold(),
+                   difficulty.casefold(), md5.lower())
             yield key, map_
 
     found = heapq.nsmallest(limit, candidates(), key=lambda item: item[0])
-    return total, [map_ for _, map_ in found]
+    return total, [Beatmap(**map_) if isinstance(map_, dict) else map_
+                   for _, map_ in found]
 
 
 def as_record(map_):

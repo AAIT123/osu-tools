@@ -21,14 +21,18 @@ class InstallerHookTests(unittest.TestCase):
                                             'printf "SCORE:%s\\n" "$*"\n')
             (repo/'osu-search').write_text('#!/usr/bin/env bash\n'
                                             'printf "SEARCH:%s\\n" "$*"\n')
+            (repo/'osu-pp-engine').write_text('#!/usr/bin/env bash\n'
+                                               'printf "%s\\n" "$*" >> "$OSU_TEST_PP_HOOK_LOG"\n')
             (repo/'osu_tools').mkdir()
             (repo/'osu_tools'/'__init__.py').write_text('')
             config = root/'config'/'osu-tools'
             config.mkdir(parents=True)
             (config/'prelaunch.json').write_text('{}')
+            (config/'pp-engine-watch.json').write_text('{"schema":1,"enabled":true,"interval_days":7}')
             bindir, datadir = root/'bin', root/'data'
             env = dict(os.environ, OSU_BIN_DIR=str(bindir), OSU_TOOLS_DIR=str(datadir),
-                       XDG_CONFIG_HOME=str(root/'config'), OSU_TEST_HOOK_LOG=str(root/'calls'))
+                       XDG_CONFIG_HOME=str(root/'config'), OSU_TEST_HOOK_LOG=str(root/'calls'),
+                       OSU_TEST_PP_HOOK_LOG=str(root/'pp-calls'))
             subprocess.run(['bash', 'install.sh'], cwd=repo, env=env,
                            capture_output=True, text=True, check=True)
             subprocess.run(['bash', '-n', str(bindir/'osu')], check=True)
@@ -40,11 +44,16 @@ class InstallerHookTests(unittest.TestCase):
                              'SCORE:recent --limit 5')
             self.assertEqual(launch('search', 'Kobaryo', '--mode', 'taiko'),
                              'SEARCH:Kobaryo --mode taiko')
+            self.assertEqual(launch('pp-engine', 'status'), '')
+            self.assertIn('status', (root/'pp-calls').read_text())
+            (root/'pp-calls').unlink()
             self.assertFalse((root/'calls').exists())
             self.assertEqual(launch(), 'GAME')
             self.assertEqual((root/'calls').read_text().strip(), 'run --quiet')
+            self.assertEqual((root/'pp-calls').read_text().strip(), 'check --scheduled --quiet')
             self.assertEqual(launch(extra={'OSU_TOOLS_SKIP_PRELAUNCH': '1'}), 'GAME')
             self.assertEqual(len((root/'calls').read_text().splitlines()), 1)
+            self.assertEqual(len((root/'pp-calls').read_text().splitlines()), 1)
 
 
 if __name__ == '__main__':

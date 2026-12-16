@@ -117,3 +117,73 @@ original play date, from online scores, or between pp algorithm releases.
 It never edits scores, replays, beatmaps, collection databases, or the readable
 index itself. The index may be transparently rebuilt if stale, as with other
 `osu scores` commands. **No background calculation** runs when launching osu!.
+
+
+## Estimated pp ranking within a recent window
+
+`osu scores pp-top` **ranks the most recent N matching locally saved plays by
+estimated pp**, not their raw score. To keep it responsive on low-end machines,
+it considers **50 recent scores by default** (`--window` accepts 1–200) and
+shows up to 20 ranked results. Older plays outside the selected window are
+**not evaluated**; this is **not an all-time, comprehensive top-plays list**.
+
+```sh
+osu scores pp-top --mode taiko --window 50 --limit 10
+osu scores pp-top 'Kobaryo' --window 100 --limit 15
+osu scores pp-top --mode mania --window 20 --json
+osu scores pp-top --all-plays --window 25 --limit 10
+```
+
+By default the list keeps only the highest estimated pp result from each
+**player + exact difficulty checksum + played mode + mods** combination within
+the recent window; `--all-plays` displays repeated attempts separately.
+Unsupported calculations and missing files are excluded from ranking, with
+skip counts and sample reasons reported. A single checksum-verifying folder
+locator is shared across calculation batches. These are approximate legacy
+pp values, **not official online pp** or your awarded pp on the play date.
+Nothing is cached beyond the existing readable score and beatmap indexes, and
+nothing is written to osu!'s files. Larger windows may be noticeably slower.
+
+
+## July 2026 calculation update: local estimates vs current website
+
+**Formula provenance matters.** osu! introduced major difficulty/pp changes in
+July 2026 for **standard, taiko and catch**. The published rosu-pp-py **4.0.2**
+was released in April 2026, prior to that update. `lazer=False` means
+**legacy score handling**, *not* the July 2026 difficulty formulas. A newer
+locally installed package version alone is not proof that it matches the site.
+
+Source: https://osu.ppy.sh/home/news/2026-07-03-performance-points-star-rating-updates
+and https://pypi.org/project/rosu-pp-py/ .
+
+Both `osu scores pp` and `osu scores pp-top` now print a formula-provenance
+warning to stderr and include a `calculator` object in JSON results. Their
+locally estimated values and recent-window rankings may differ from live osu!.
+
+To **compare against current osu! values**, explicitly request API results:
+
+```sh
+osu scores pp --mode taiko --limit 5 --official
+osu scores pp 'Kobaryo' --limit 3 --official --json
+```
+
+This does **not** replace the local estimate or make an arbitrary unsent score
+have official pp. Each result contains `official_stars` (current API difficulty
+for the beatmap ID, played ruleset and legacy mod bitmask, where available) and
+`official_pp` (currently awarded pp from a matching *submitted* score ID).
+Unsubmitted plays or maps missing online IDs have no `official_pp`; errors are
+reported per result and no invented pp is supplied. Exactly matching score
+IDs and beatmap IDs are checked before accepting server pp.
+
+`--official` is only available on `pp` and requires `--limit 5` or fewer to
+bound API traffic. It requires the same optional credentials as `osu profile`,
+contacts osu! only when requested, and sends **IDs and mods**, not local hit
+counts, filenames, private replay data, or local score rows. The client does
+not write any osu! database. The website's score pp can be null for
+unranked maps, restricted scores or unavailable submissions. Live API
+comparisons should be tested with your own account: the automated tests use
+mocked API responses, not the live service.
+
+`pp-top` intentionally stays an offline **older-formula estimate** until a
+calculator implementing the July rework becomes available and is verified.
+Do not mistake its ranking for the site's current top plays.

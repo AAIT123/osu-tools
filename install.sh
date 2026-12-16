@@ -52,6 +52,16 @@ if [ "${1:-}" = "search" ]; then
   printf 'osu-tools: osu-search is missing; reinstall osu-tools\n' >&2
   exit 1
 fi
+# Track calculation-engine updates without starting osu! or modifying packages.
+if [ "${1:-}" = "pp-engine" ]; then
+  _osu_pp_engine="${OSU_TOOLS_DIR:-$HOME/.local/share/osu-tools}/osu-pp-engine"
+  if [ -x "$_osu_pp_engine" ]; then
+    shift
+    exec "$_osu_pp_engine" "$@"
+  fi
+  printf 'osu-tools: osu-pp-engine is missing; reinstall osu-tools\n' >&2
+  exit 1
+fi
 # --- osu-tools optional prelaunch hook ---
 if [ "$#" -eq 0 ] && [ "${OSU_TOOLS_SKIP_PRELAUNCH:-0}" != "1" ]; then
   _osu_cfg="${XDG_CONFIG_HOME:-$HOME/.config}/osu-tools/prelaunch.json"
@@ -60,6 +70,12 @@ if [ "$#" -eq 0 ] && [ "${OSU_TOOLS_SKIP_PRELAUNCH:-0}" != "1" ]; then
     "$_osu_helper" run --quiet || printf 'osu-tools: prelaunch check failed (game will still start)\n' >&2
   fi
   unset _osu_cfg _osu_helper
+  _osu_pp_watch="${XDG_CONFIG_HOME:-$HOME/.config}/osu-tools/pp-engine-watch.json"
+  _osu_pp_helper="${OSU_TOOLS_DIR:-$HOME/.local/share/osu-tools}/osu-pp-engine"
+  if [ -f "$_osu_pp_watch" ] && [ -x "$_osu_pp_helper" ]; then
+    "$_osu_pp_helper" check --scheduled --quiet || :
+  fi
+  unset _osu_pp_watch _osu_pp_helper
 fi
 # --- end osu-tools prelaunch hook ---
 '''

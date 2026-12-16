@@ -31,11 +31,14 @@
 #   osu-current get       # same as above
 #   osu-current path      # same as above
 #   osu-current folder    # print just the containing beatmapset folder
+#   osu-current stop      # stop a running watcher (osu starts a fresh one on launch)
 
 set -euo pipefail
 
 OSU_SONGS="${OSU_SONGS:-$HOME/.local/share/osu-wine/osu!/Songs}"
+OSU_SONGS="${OSU_SONGS/#\~/$HOME}"
 STATE_FILE="${OSU_CURRENT_STATE:-$HOME/.cache/osu-current-map}"
+STATE_FILE="${STATE_FILE/#\~/$HOME}"
 
 watch() {
     command -v inotifywait >/dev/null 2>&1 || {
@@ -98,12 +101,20 @@ folder() {
     dirname "$(get)"
 }
 
+# Stop the watcher. Its inotifywait goes first: once that pipeline ends the script exits by
+# itself, and nothing is left holding one kernel watch per Songs folder.
+stop() {
+    pkill -f -- 'inotifywait -mrq -e open --format %w%f' 2>/dev/null || true
+    pkill -f -- 'osu-current watch$' 2>/dev/null || true
+}
+
 case "${1:-get}" in
     watch) watch ;;
+    stop) stop ;;
     get|path) get ;;
     folder) folder ;;
     *)
-        echo "Usage: osu-current [watch|get|folder]" >&2
+        echo "Usage: osu-current [watch|stop|get|folder]" >&2
         exit 1
         ;;
 esac

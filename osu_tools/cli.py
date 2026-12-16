@@ -6,7 +6,7 @@ import sys
 import time
 from . import paths
 from .binary import FormatError
-from .database import load_beatmaps, load_collections, dump_collections, played_hashes, player_from_header
+from .database import load_collections, dump_collections, player_from_header
 from .collections import sync as sync_collection_rules
 from .safety import SafetyError, sha256, write_verified
 from .cache import cached_beatmaps, cached_played_hashes, source_fingerprint
@@ -354,16 +354,32 @@ def main_scores(argv=None):
                          best_saved_per_difficulty, summarize_saved_scores)
     parser = argparse.ArgumentParser(description='Offline osu!stable saved scores (scores.db)')
     parser.add_argument('command', nargs='?', default='recent',
-                        choices=['recent', 'best', 'map', 'search', 'pbs', 'summary', 'pp'])
+                        choices=['recent', 'best', 'map', 'search', 'pbs', 'summary', 'pp', 'pp-top'])
     parser.add_argument('value', nargs='?',
                         help='Map path/checksum (map), or artist/title/difficulty (search, optional for pbs)')
     parser.add_argument('--limit', type=int, default=20, help='Maximum score rows (1-100)')
     parser.add_argument('--mode', choices=sorted(MODE_IDS), help='Played ruleset (including converts)')
     parser.add_argument('--player', help='Filter exactly by player name, case-insensitive')
+    parser.add_argument('--window', type=int, default=50,
+                        help='pp-top only: evaluate the most recent N matching scores (1–200, default 50)')
+    parser.add_argument('--all-plays', action='store_true',
+                        help='pp-top only: retain repeated plays with the same map, mode and mods')
+    parser.add_argument('--official', action='store_true',
+                        help='pp only: compare live osu! pp/SR (max 5, submitted online IDs for pp)')
     parser.add_argument('--json', action='store_true', help='Machine-readable JSON results')
     args = parser.parse_args(argv)
     if not 1 <= args.limit <= 100:
         parser.error('--limit must be between 1 and 100')
+    if args.official and args.command != 'pp':
+        parser.error('--official is only available for the pp command')
+    if args.official and args.limit > 5:
+        parser.error('--official requires --limit 5 or fewer to limit API traffic')
+    if args.command != 'pp-top' and (args.window != 50 or args.all_plays):
+        parser.error('--window and --all-plays only apply to pp-top')
+    if args.command == 'pp-top' and not 1 <= args.window <= 200:
+        parser.error('--window must be between 1 and 200')
+    if args.command in {'pp', 'pp-top'} and args.limit > 20:
+        parser.error('pp estimation is limited to 20 displayed plays per run')
     if args.command in {'recent', 'best', 'summary'} and args.value:
         parser.error(f'{args.command} does not take a positional value')
     if args.command == 'search' and not args.value:
@@ -377,7 +393,7 @@ def main_scores(argv=None):
     # Resolve titles from the verified beatmap index. A score is identified by
     # its played ruleset, independently of the map's native mode.
     _, _, maps = cached_beatmaps(maps_path)
-    if args.command in {'search', 'pbs', 'pp'} and args.value:
+    if args.command in {'search', 'pbs', 'pp', 'pp-top'} and args.value:
         eligible = match_maps(args.value, maps)
 
     if args.command == 'summary':
@@ -403,17 +419,57 @@ def main_scores(argv=None):
             print('No matching saved scores in scores.db.')
         return 0
 
+    if args.command == 'pp-top':
+        if args.limit > 20:
+            parser.error('pp-top can return at most 20 estimated plays')
+        from .local_pp import ranked_recent_estimates, _rosu_engine
+        rosu = _rosu_engine()
+        from .local_pp import engine_status
+        status = engine_status(rosu)
+        print('NOTICE: '+status['notice'], file=sys.stderr)
+        count, rows = find_scores(scores_path, limit=args.window, order='recent',
+                                  mode=mode, player=args.player, eligible=eligible)
+        result = ranked_recent_estimates(rows, maps, limit=args.limit,
+                                         unique=not args.all_plays, rosu=rosu)
+        result.update(calculator=status, matching_count=count, window_count=len(rows),
+                      method='estimated_legacy_pp_recent_window',
+                      grouping=('none' if args.all_plays else
+                                'player+diff_md5+played_mode+mods_bitmask'))
+        if args.json:
+            print(json.dumps(result, ensure_ascii=False, indent=2))
+            return 0
+        print(f'{count:,} saved score(s) match; compared the {len(rows)} most recent, '
+              f'with {result["skipped_count"]} skipped; '
+              f'showing {len(result["scores"])} highest estimated pp results '
+              f'(not all-time and not official online pp)')
+        for i, row in enumerate(result['scores'], 1):
+            stars = (f' | {row["estimated_stars"]:.2f} stars'
+                     if row['estimated_stars'] is not None else '')
+            print(f'#{i} ~{row["estimated_pp"]:.2f} pp{stars} | '
+                  f'{row["mode_name"]} | {row["mods"]} | '
+                  f'{row["date_utc"] or "unknown date"}')
+            print('  ' + row['map_label'])
+        if result['skipped_count']:
+            print('Some scores were skipped (missing map or unsupported pp calculation); '
+                  'use --json for sample reasons.')
+        return 0
+
     if args.command == 'pp':
         if args.limit > 20:
             parser.error('pp estimation is limited to 20 saved plays per run')
         from .local_pp import local_estimates, _rosu_engine
         rosu = _rosu_engine()  # fail helpfully if optional dependency is missing
+        from .local_pp import engine_status, attach_official
+        status = engine_status(rosu)
+        print('NOTICE: '+status['notice'], file=sys.stderr)
         count, rows = find_scores(scores_path, limit=args.limit, order='recent',
                                   mode=mode, player=args.player, eligible=eligible)
         enriched = local_estimates(rows, maps, rosu=rosu)
+        if args.official:
+            attach_official(enriched, maps)
         if args.json:
             print(json.dumps({'matching_count': count, 'method': 'estimated_legacy_pp',
-                              'scores': enriched}, ensure_ascii=False, indent=2))
+                              'calculator': status, 'scores': enriched}, ensure_ascii=False, indent=2))
             return 0
         print(f'{count:,} locally saved score(s) match; estimating most recent '
               f'{len(enriched)} (not official online pp)')
@@ -427,6 +483,13 @@ def main_scores(argv=None):
             print(f'{row["mode_name"]} | {row["mods"]} | {summary} | '
                   f'{row["date_utc"] or "unknown date"}')
             print('  ' + row['map_label'])
+            if args.official:
+                online_pp = (f'{row["official_pp"]:.2f} pp' if row['official_pp'] is not None
+                             else 'unavailable')
+                online_sr = (f'{row["official_stars"]:.2f}★' if row['official_stars'] is not None
+                             else 'unavailable')
+                note = f' ({row["official_note"]})' if row['official_note'] else ''
+                print(f'  osu! API: {online_pp} awarded | {online_sr} current SR{note}')
         return 0
 
     if args.command == 'pbs':
@@ -500,14 +563,26 @@ def main_search(argv=None):
         if len(collections) > 1:
             raise ValueError(f'Ambiguous collection name: {args.collection!r}')
         hashes = {h.lower() for h in collections[0].hashes}
-    _, _, maps = cached_beatmaps(paths.osu_root()/'osu!.db')
+    from .cache import iter_search_beatmap_rows
     t_loaded = time.perf_counter()
+    params = dict(native_mode=MODE_IDS.get(args.mode), loved=args.loved,
+                  collection_hashes=hashes, beatmap_id=args.beatmap_id,
+                  beatmapset_id=args.set_id, limit=args.limit)
+    discovered = set()
+    map_path = paths.osu_root() / 'osu!.db'
+    # Search exhausts the stream and verifies its entire digest before
+    # returning results. If damaged, discard partial results and rebuild once.
+    try:
+        total, found = search_beatmaps(iter_search_beatmap_rows(map_path), query,
+                                       found_collection_hashes=discovered, **params)
+    except (OSError, ValueError, KeyError, TypeError, UnicodeError) as exc:
+        print(f'osu-tools: search index invalid ({exc}); rebuilding...', file=sys.stderr)
+        _, _, maps = cached_beatmaps(map_path, refresh=True)
+        discovered.clear()
+        total, found = search_beatmaps(maps, query,
+                                       found_collection_hashes=discovered, **params)
     if hashes is not None:
-        unresolved = sum(h not in maps for h in hashes)
-    total, found = search_beatmaps(maps, query, native_mode=MODE_IDS.get(args.mode),
-                                   loved=args.loved, collection_hashes=hashes,
-                                   beatmap_id=args.beatmap_id, beatmapset_id=args.set_id,
-                                   limit=args.limit)
+        unresolved = len(hashes - discovered)
     t_searched = time.perf_counter()
     if args.json:
         print(json.dumps({'matching_count': total, 'returned_count': len(found),
@@ -528,8 +603,118 @@ def main_search(argv=None):
         if not total:
             print('No installed difficulties matched the specified filters.')
     if args.timings:
-        print(f'Timings: load {t_loaded-t0:.3f}s, search {t_searched-t_loaded:.3f}s, '
+        print(f'Timings: setup {t_loaded-t0:.3f}s, search+verified-index {t_searched-t_loaded:.3f}s, '
               f'total {t_searched-t0:.3f}s', file=sys.stderr)
+    return 0
+
+
+def _switch_list(installs):
+    root, active_name = installs.active()
+    entries = installs.load()
+    width = max((len(name) for name in entries), default=0)
+    for name, folder in sorted(entries.items()):
+        notes = installs.folder_notes(Path(folder))
+        suffix = f'  [{"; ".join(notes)}]' if notes else ''
+        print(f'{"*" if name == active_name else " "} {name:<{width}}  {folder}{suffix}')
+    if root is None:
+        print(f'No active install: {paths.path_file()} is missing or empty.')
+    elif active_name is None:
+        print(f'? {root}  (active, not registered; add it with: osu switch add NAME "{root}")')
+    if not entries:
+        print('No installs registered. Add one with: osu switch add NAME /path/to/osu!  '
+              '(or: osu switch import)')
+    conflict = installs.override_conflict()
+    if conflict:
+        print(f'Warning: {conflict}')
+
+
+def _game_running():
+    from .safety import game_is_running
+    try:
+        return game_is_running()
+    except SafetyError:
+        return False
+
+
+def _stop_watcher(running):
+    """Restart-by-stopping: the next `osu` launch starts a watcher on the new install."""
+    import os
+    import subprocess
+    tool = Path(os.environ.get('OSU_TOOLS_DIR', '~/.local/share/osu-tools')).expanduser() / 'osu-current'
+    if not os.access(tool, os.X_OK):
+        print(f'  note: a map watcher (pid {running[0]}) is still watching the previous install; '
+              'stop it with: osu current stop')
+        return
+    subprocess.run([str(tool), 'stop'], check=False)
+    print('  stopped the map watcher (it was watching the previous install); `osu` starts a fresh one')
+
+
+def main_switch(argv=None):
+    from . import installs
+    argv = list(sys.argv[1:] if argv is None else argv)
+    if argv and argv[0] not in installs.SUBCOMMANDS and not argv[0].startswith('-'):
+        argv.insert(0, 'use')
+    parser = argparse.ArgumentParser(
+        prog='osu switch', formatter_class=argparse.RawDescriptionHelpFormatter,
+        description='Switch between named osu! game folders. The active one is whatever your\n'
+                    f'osupath file ({paths.path_file()}) points at, so switching by hand still works.',
+        epilog='examples:\n  osu switch                         list installs\n'
+               '  osu switch import                  adopt osupath.big, osupath.lite, ...\n'
+               '  osu switch add lite ~/osu-lite/osu!\n  osu switch lite                    make it the active install')
+    sub = parser.add_subparsers(dest='command')
+    sub.add_parser('list', help='show installs and which one is active (default)')
+    add = sub.add_parser('add', help='register a game folder under a name')
+    add.add_argument('name')
+    add.add_argument('folder')
+    remove = sub.add_parser('remove', help='forget a name (never touches files)')
+    remove.add_argument('name')
+    sub.add_parser('current', help='print the active install')
+    sub.add_parser('import', help='adopt osupath.<name> files next to the osupath file')
+    use = sub.add_parser('use', help='make a registered install the active one (the default for a bare name)')
+    use.add_argument('name')
+    args = parser.parse_args(argv)
+    command = args.command or 'list'
+    if command == 'list':
+        _switch_list(installs)
+    elif command == 'add':
+        for note in installs.add(args.name, args.folder):
+            print(f'  note: {note}')
+        print(f"Registered '{args.name}'. Activate it with: osu switch {args.name}")
+    elif command == 'remove':
+        installs.remove(args.name)
+        print(f"Forgot '{args.name}' (no files were touched).")
+    elif command == 'current':
+        root, name = installs.active()
+        if root is None:
+            print(f'No active install: {paths.path_file()} is missing or empty.', file=sys.stderr)
+            return 1
+        print(f'{name or "(not registered)"}: {root}')
+    elif command == 'import':
+        adopted, skipped = installs.import_siblings()
+        for name in adopted:
+            print(f"Adopted '{name}'.")
+        for line in skipped:
+            print(f'  skipped {line}')
+        if not adopted and not skipped:
+            print(f'No osupath.<name> files found next to {paths.path_file()}.')
+    else:
+        was_running = _game_running()
+        result = installs.activate(args.name)
+        if result.changed:
+            print(f"Switched to '{result.name}' ({result.path}). The next `osu` launch uses it.")
+        else:
+            print(f"'{result.name}' is already the active install ({result.path}).")
+        for note in result.notes:
+            print(f'  note: {note}')
+        if was_running and result.changed:
+            print('  note: osu! is running; it keeps its current install until you restart it')
+        elif result.changed:
+            watchers = installs.running_watchers()
+            if watchers:
+                _stop_watcher(watchers)
+        conflict = installs.override_conflict()
+        if conflict:
+            print(f'Warning: {conflict}')
     return 0
 
 
@@ -540,6 +725,13 @@ def main_doctor(argv=None):
     parser.add_argument('--deep', action='store_true', help='Count beatmap folders (slower on large libraries)')
     args = parser.parse_args(argv)
     print('osu-tools diagnostics')
+    from . import installs
+    root, install_name = installs.active()
+    print(f'  Game folder: {paths.osu_root()} (from {paths.install_source()}'
+          + (f'; active install: {install_name}' if install_name else '') + ')')
+    conflict = installs.override_conflict()
+    if conflict:
+        print(f'  WARNING: {conflict}')
     for label, p in [('Songs', paths.songs_dir()), ('osu!.db', paths.osu_root()/'osu!.db'),
                      ('collection.db', paths.osu_root()/'collection.db'),
                      ('scores.db', paths.osu_root()/'scores.db'), ('Current state', paths.state_file())]:

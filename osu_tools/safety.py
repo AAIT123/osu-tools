@@ -52,19 +52,28 @@ def write_verified(path: Path, content: bytes, original_hash: str, *, force=Fals
     for n in range(1000):
         candidate = path.with_name(f'{path.name}.bak.{stamp}.{n:03d}')
         try:
-            with candidate.open('xb') as dst, path.open('rb') as src:
+            dst = candidate.open('xb')
+        except FileExistsError:
+            continue
+        # From here the file exists because *we* just created it exclusively, so removing
+        # it on failure can never touch someone else's backup. A partial copy must never
+        # be left behind looking like a real one.
+        try:
+            with dst, path.open('rb') as src:
                 shutil.copyfileobj(src, dst, length=1024 * 1024)
                 dst.flush()
                 os.fsync(dst.fileno())
             os.chmod(candidate, original_mode)
-            backup = candidate
-            break
-        except FileExistsError:
-            continue
+        except BaseException:
+            candidate.unlink(missing_ok=True)
+            raise
+        backup = candidate
+        break
     if backup is None:
         raise SafetyError('Could not allocate a unique backup filename')
     if sha256(backup) != original_hash:
-        raise SafetyError(f'Backup verification failed; original untouched: {backup}')
+        backup.unlink(missing_ok=True)
+        raise SafetyError('Backup verification failed (bad copy removed); original untouched')
     # Same-directory tempfile + os.replace for atomic visibility.
     fd, temporary = tempfile.mkstemp(prefix=f'.{path.name}.', suffix='.tmp', dir=str(path.parent))
     try:

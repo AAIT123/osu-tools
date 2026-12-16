@@ -15,6 +15,42 @@ TOOLS_DIR="${OSU_TOOLS_DIR:-$HOME/.local/share/osu-tools}"
 # Change this one line if your setup uses a different launcher/path.
 OSU_LAUNCH_CMD="${OSU_LAUNCH_CMD:-osu-wine}"
 
+# Which install will osu-wine launch? osu-winello keeps that in an "osupath" file. The tools
+# follow it (unless OSU_SONGS is set explicitly) so they never touch a different install than
+# the one you play. OSU_SONGS_DERIVED marks the value as ours, so the tools can tell it from an
+# override you set yourself. These rules mirror osu_tools/paths.py parse_install_path(); a test keeps
+# the two in step. The value goes only to tools and the map watcher, never to the game launch.
+trim() {
+    local s="$1"
+    s="${s#"${s%%[![:space:]]*}"}"
+    s="${s%"${s##*[![:space:]]}"}"
+    printf '%s' "$s"
+}
+
+songs_env=()
+if [ -z "${OSU_SONGS:-}" ]; then
+    osupath_file="${OSU_PATH_FILE:-$HOME/.local/share/osuconfig/osupath}"
+    # shellcheck disable=SC2088  # matching a literal leading "~" on purpose, not expanding it
+    case "$osupath_file" in "~"|"~/"*) osupath_file="$HOME${osupath_file#\~}" ;; esac
+    active=""
+    if [ -r "$osupath_file" ]; then
+        while IFS= read -r line || [ -n "$line" ]; do
+            line="$(trim "$line")"
+            if [ -n "$line" ]; then active="$line"; break; fi
+        done < "$osupath_file"
+    fi
+    if [ "${#active}" -ge 2 ]; then
+        case "$active" in
+            \"*\"|\'*\') active="$(trim "${active:1:${#active}-2}")" ;;
+        esac
+    fi
+    # shellcheck disable=SC2088  # same: literal "~" match
+    case "$active" in "~"|"~/"*) active="$HOME${active#\~}" ;; esac
+    while [[ "$active" == */ && "$active" != "/" ]]; do active="${active%/}"; done
+    if [[ "${active,,}" == */osu!.exe ]]; then active="${active%/*}"; fi
+    if [ -n "$active" ]; then songs_env=(env "OSU_SONGS=$active/Songs" "OSU_SONGS_DERIVED=$active/Songs"); fi
+fi
+
 list_tools() {
     echo "osu — usage:"
     echo "  osu                launch osu! (via: $OSU_LAUNCH_CMD)"
@@ -50,7 +86,7 @@ if [ "$#" -eq 0 ]; then
     if [ -x "$watch_tool" ]; then
         if ! pgrep -f -- "${watch_tool} watch\$" >/dev/null 2>&1; then
             mkdir -p "$cache_dir"
-            nohup "$watch_tool" watch >"$watch_log" 2>&1 &
+            nohup ${songs_env[@]+"${songs_env[@]}"} "$watch_tool" watch >"$watch_log" 2>&1 &
             watch_pid="$!"
             disown
             # Give it a moment to fail fast (e.g. inotify watch limit) so we
@@ -80,7 +116,7 @@ sub="$1"; shift
 tool="$TOOLS_DIR/osu-$sub"
 
 if [ -x "$tool" ]; then
-    exec "$tool" "$@"
+    exec ${songs_env[@]+"${songs_env[@]}"} "$tool" "$@"
 else
     echo "Unknown subcommand: '$sub'" >&2
     echo >&2

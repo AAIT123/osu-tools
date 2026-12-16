@@ -42,11 +42,11 @@ import struct
 import sys
 import time
 
-OSU_SONGS = os.environ.get(
-    "OSU_SONGS", os.path.expanduser("~/.local/share/osu-wine/osu!/Songs")
+OSU_SONGS = os.path.expanduser(
+    os.environ.get("OSU_SONGS", "~/.local/share/osu-wine/osu!/Songs")
 )
 OSU_ROOT = os.path.dirname(OSU_SONGS.rstrip("/"))
-BACKUP_DIR = os.environ.get("OSU_BACKUP_DIR", os.path.expanduser("~/osu-backups"))
+BACKUP_DIR = os.path.expanduser(os.environ.get("OSU_BACKUP_DIR", "~/osu-backups"))
 NAME_RE = re.compile(r"^\d{8}-\d{6}(-\d+)?$")
 TARGET_PRACTICE = 8388608
 
@@ -266,8 +266,14 @@ def make_backup(with_osudb):
     return final
 
 
-def prune(keep):
+def prune(keep, just_made=None):
+    """Keep the newest `keep` backups. Names are local-time stamps, so a clock that
+    stepped backwards (DST, NTP) can sort a fresh backup as 'old'; the one just
+    created is therefore always treated as the newest and never deleted."""
     backups = list_backups()
+    if just_made is not None:
+        newest = os.path.basename(just_made)
+        backups = [n for n in backups if n != newest] + [newest]
     doomed = backups[:-keep] if len(backups) > keep else []
     for name in doomed:
         shutil.rmtree(os.path.join(BACKUP_DIR, name))
@@ -377,7 +383,7 @@ def main():
         sys.exit(1)
 
     print(f"\nBacked up to {path}")
-    prune(args.keep)
+    prune(args.keep, just_made=path)
 
     if args.rebuild_scores:
         if not rebuild_scores(path, args.yes):

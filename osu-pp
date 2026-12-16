@@ -24,9 +24,8 @@ import argparse
 import os
 import sys
 
-CURRENT_STATE = os.environ.get(
-    "OSU_CURRENT_STATE",
-    os.path.expanduser("~/.cache/osu-current-map"),
+CURRENT_STATE = os.path.expanduser(
+    os.environ.get("OSU_CURRENT_STATE", "~/.cache/osu-current-map")
 )
 
 

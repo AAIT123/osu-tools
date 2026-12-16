@@ -11,7 +11,6 @@ import os
 from pathlib import Path
 import sys
 import tempfile
-from . import paths
 from .binary import FormatError
 from .database import Beatmap, load_beatmaps, played_hashes, iter_saved_scores
 
@@ -216,3 +215,34 @@ def cached_played_hashes(path: Path, *, refresh=False, enabled=True, inform=None
         result = played_hashes(path)
         _ensure_source(path, stamp)
         return result
+
+
+def iter_search_beatmap_rows(path: Path, *, inform=None):
+    """Stream a verified readable index without constructing the full map table.
+
+    Unlike cached_beatmaps(), this is intended for a one-pass consumer such as
+    offline search. The caller MUST exhaust this iterator to verify the full
+    SHA-256 and the source fingerprint before using search results. If the
+    index is damaged, the caller can discard the results and rebuild once.
+    """
+    path = Path(path)
+    stamp = list(source_fingerprint(path))
+    base = _folder()
+    entry = _manifest(base).get('beatmaps', {})
+    file = base / entry.get('file', 'not-present')
+    if (entry.get('fingerprint') != stamp or not file.is_file()
+            or file.is_symlink()):
+        # Cold start or invalidation: the existing single parse also recreates
+        # the canonical readable index. Do not create any secondary cache.
+        _, _, maps = cached_beatmaps(path, inform=inform)
+        for bm in maps.values():
+            yield bm
+        _ensure_source(path, stamp)
+        return
+    count = 0
+    for row in _read_jsonl(file, entry['sha256']):
+        count += 1
+        yield row
+    if count != entry['count']:
+        raise ValueError('Index row count differs from manifest')
+    _ensure_source(path, stamp)

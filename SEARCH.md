@@ -38,6 +38,13 @@ disk; use checksum verification when performing pp calculations.
 
 The initial cache build still reads `osu!.db`; later searches reuse
 `~/.local/share/osu-tools/library-index/`. If osu! updates its database, the
-cache is refreshed. Search time is dominated by loading the existing index,
-not by network traffic. `osu scores search ...` is a **different** command
+cache is refreshed. **Warm searches now stream the same checksum-verified
+JSONL records** instead of building an entire dictionary of 224,000+ Python
+beatmap objects. No second search cache/database is introduced. If verification
+fails, partial results are discarded, the index is rebuilt and the search is
+retried. Memory consumption remains bounded by the number of results and, when
+filtering a collection, that collection's checksum set. Cold rebuilds still
+need to parse the source `osu!.db`. `--timings` breaks out setup and the
+combined streaming/verification/search time; it no longer reports a separate
+full-index-load stage on warm searches. `osu scores search ...` is a **different** command
 and only searches locally *saved score records*.

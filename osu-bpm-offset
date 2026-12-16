@@ -19,9 +19,8 @@ import sys
 import numpy as np
 import librosa
 
-CURRENT_STATE = os.environ.get(
-    "OSU_CURRENT_STATE",
-    os.path.expanduser("~/.cache/osu-current-map"),
+CURRENT_STATE = os.path.expanduser(
+    os.environ.get("OSU_CURRENT_STATE", "~/.cache/osu-current-map")
 )
 
 

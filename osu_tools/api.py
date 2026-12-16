@@ -1,8 +1,10 @@
 """Small, opt-in osu! API v2 client. No external Python dependencies."""
+import http.client
 import json
 import os
 from pathlib import Path
 import stat
+import tempfile
 import time
 import urllib.error
 import urllib.parse
@@ -13,7 +15,11 @@ API_BASE = 'https://osu.ppy.sh'
 
 
 class ApiError(RuntimeError):
-    pass
+    """Any osu! API failure. `status` is the HTTP status when there was one."""
+
+    def __init__(self, message, status=None):
+        super().__init__(message)
+        self.status = status
 
 
 def credentials():
@@ -61,17 +67,22 @@ class Client:
                                          headers={'Accept': 'application/json',
                                                   'Content-Type': 'application/x-www-form-urlencoded'})
         data = self._request(request)
+        if not isinstance(data, dict) or not data.get('access_token'):
+            raise ApiError('osu! API token response did not include an access token')
         self._token = data['access_token']
+        try:
+            ttl = int(data.get('expires_in', 3600))
+        except (TypeError, ValueError):
+            ttl = 3600
         try:
             cache.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
             # Write atomically to prevent torn cache records.
-            import tempfile
             fd, temp = tempfile.mkstemp(dir=cache.parent, prefix='.token-')
             try:
                 os.chmod(temp, 0o600)
                 with os.fdopen(fd, 'w', encoding='utf-8') as f:
                     json.dump({'client_id': cid, 'access_token': self._token,
-                               'expires_at': time.time()+int(data.get('expires_in', 3600))}, f)
+                               'expires_at': time.time() + ttl}, f)
                 os.replace(temp, cache)
             finally:
                 if os.path.exists(temp):
@@ -85,12 +96,15 @@ class Client:
             with self.opener(request, timeout=15) as resp:
                 return json.load(resp)
         except urllib.error.HTTPError as exc:
+            exc.close()  # an HTTPError is a live response; don't hold its connection until GC
             if exc.code == 404:
                 return None
             if exc.code == 429:
-                raise ApiError('osu! API rate limit reached; retry later') from exc
-            raise ApiError(f'osu! API returned HTTP {exc.code} for {request.full_url}') from exc
-        except (urllib.error.URLError, TimeoutError) as exc:
+                raise ApiError('osu! API rate limit reached; retry later', status=429) from exc
+            raise ApiError(f'osu! API returned HTTP {exc.code} for {request.full_url}',
+                           status=exc.code) from exc
+        except (OSError, http.client.HTTPException) as exc:
+            # URLError, timeouts, resets and truncated bodies (read inside json.load) all land here.
             raise ApiError(f'Cannot reach osu! API: {exc}') from exc
         except (ValueError, KeyError) as exc:
             raise ApiError('Unexpected osu! API response') from exc
@@ -106,7 +120,7 @@ class Client:
         try:
             return self._request(request)
         except ApiError as exc:
-            if 'HTTP 401 ' in str(exc):
+            if exc.status == 401:
                 self._token = None
                 request.remove_header('Authorization')
                 # revoke cache: token may have been invalidated early
@@ -115,6 +129,42 @@ class Client:
                 request.add_header('Authorization', 'Bearer '+self.token())
                 return self._request(request)
             raise
+
+    def post(self, path, payload):
+        """JSON POST to a public OAuth endpoint; no gameplay data is uploaded."""
+        url = self.base + '/api/v2/' + path.lstrip('/')
+        body = json.dumps(payload).encode('utf-8')
+
+        def send():
+            request = urllib.request.Request(url, data=body, headers={
+                'Authorization': 'Bearer ' + self.token(),
+                'Accept': 'application/json',
+                'Content-Type': 'application/json',
+                'User-Agent': 'osu-tools/0.2 (personal lightweight CLI)'})
+            return self._request(request)
+
+        try:
+            return send()
+        except ApiError as exc:
+            if 'HTTP 401 ' not in str(exc):
+                raise
+            self._token = None
+            try:
+                (cache_dir() / 'token.json').unlink()
+            except OSError:
+                pass
+            return send()
+
+    def official_score(self, score_id, mode):
+        if mode not in ('osu', 'taiko', 'fruits', 'mania') or not 0 < int(score_id) < 2**63:
+            raise ValueError('Invalid online score id or ruleset')
+        return self.get(f'scores/{mode}/{int(score_id)}')
+
+    def beatmap_attributes(self, beatmap_id, mode, mods=0):
+        if mode not in ('osu', 'taiko', 'fruits', 'mania') or not 0 < int(beatmap_id) < 2**63:
+            raise ValueError('Invalid beatmap id or ruleset')
+        return self.post(f'beatmaps/{int(beatmap_id)}/attributes',
+                         {'ruleset': mode, 'mods': int(mods)})
 
     def user(self, name, mode='osu'):
         return self.get('users/'+urllib.parse.quote(str(name), safe='')+'/'+mode,

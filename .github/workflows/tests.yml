@@ -15,3 +15,12 @@ jobs:
           python-version: ${{ matrix.python }}
       - name: Run dependency-free regression tests
         run: python -m unittest discover -s tests -v
+      - name: Check the standalone scripts (they have no .py extension)
+        run: |
+          for f in osu osu-* install.sh; do
+            case "$(head -1 "$f")" in
+              *python*) python -m py_compile "$f" ;;
+              *bash*)   bash -n "$f" ;;
+            esac
+          done
+          shellcheck osu osu-current osu-fix-video install.sh

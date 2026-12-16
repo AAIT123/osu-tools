@@ -27,11 +27,13 @@ The installer places scripts and `osu_tools/` in `~/.local/share/osu-tools`, and
 | Command | Description | Source |
 | --- | --- | --- |
 | `osu` | Launch osu! and start last-opened-map tracker | Existing Wine launcher |
-| `osu current` | Last opened `.osu` file (heuristic, not guaranteed live state) | inotify |
+| `osu current` | Last opened `.osu` file (heuristic, not guaranteed live state); `osu current stop` ends the watcher | inotify |
+| **`osu fetch`** | Download missing ranked/loved/most-played/collection maps from mirrors or osu! itself, with caps and resume | mirrors / your osu! session; see [FETCH.md](FETCH.md) |
+| **`osu switch [NAME]`** | List / add / import / activate named game folders (e.g. a big library and a light tournament copy) | your `osupath` file |
 | `osu pp` | Local pp / difficulty calculation | rosu-pp-py |
 | `osu recent` | Last saved replay / pp | local replay files |
 | **`osu search QUERY [--mode MODE] [--collection NAME]`** | Offline installed difficulty search, exact collection filter and JSON output | readable `osu!.db` index |
-| **`osu scores [recent|best|map|search|pbs|summary|pp]`** | Offline saved-score lookup, per-mode accuracy and JSON output | local `scores.db` + readable cache |
+| **`osu scores [recent|best|map|search|pbs|summary|pp|pp-top]`** | Offline saved-score lookup, per-mode accuracy and JSON output | local `scores.db` + readable cache |
 | `osu fix-video` | Video compatibility workaround | ffmpeg |
 | `osu bpm-offset` | Audio timing estimate | librosa |
 | `osu backup` | Verified backups of game data | osu! databases |
@@ -51,6 +53,22 @@ The installer places scripts and `osu_tools/` in `~/.local/share/osu-tools`, and
 | **`osu doctor [--deep]`** | Lightweight path/dependency/config diagnostic | local system |
 
 **Database edits are dry-run by default**, require `--apply`, refuse to write if osu! appears to be running, verify a uniquely named backup and atomically replace the original. A bulk-change guard blocks applies exceeding 1,000 additions or 100 removals unless explicitly approved with `--allow-large` (or thresholds adjusted). `--force` overrides the process check but is **unsafe**. Old tools such as `osu fix-video` have their own safety behavior; these new guarantees refer specifically to the refactored `osu collections` commands.
+
+## Several installs (big library, tournament copy, ...)
+
+osu-winello decides which game folder to launch from one file, `~/.local/share/osuconfig/osupath`. `osu switch` manages that file by name, and every `osu` tool follows it, so `osu collections`, `osu backup` and the rest always act on the install you are about to play.
+
+```bash
+osu switch import          # adopt osupath.big, osupath.lite, ... if you already keep copies like that
+osu switch add lite ~/osu-lite/osu!
+osu switch                 # list; * marks the active install
+osu switch lite            # make it active; the next `osu` launches it
+```
+
+- The `osupath` file stays the only record of which install is active, so switching by hand (`cp osupath.lite osupath`) still works and the tools notice.
+- Tools resolve the game folder from, in order: an explicit `$OSU_SONGS`, the `osupath` file, then `~/.local/share/osu-wine/osu!`. `osu doctor` and `osu switch` warn when `$OSU_SONGS` overrides the active install.
+- A folder on an unmounted drive is refused (nothing is changed). Switching restarts the map watcher so it never watches the previous install; `osu` starts a fresh one on launch.
+- This switches *between* installs. osu! itself runs one instance at a time; it does not start two clients. Use `OSU_PATH_FILE` if your osupath file lives somewhere else.
 
 ## Your collection scheme
 
@@ -173,3 +191,37 @@ recent saved plays with available, checksum-matched `.osu` files. This is
 read-only and on-demand (never part of prelaunch), not official pp or a global
 pp-sorted leaderboard. Supports standard maps played as converts; other native
 modes cannot convert. See [SCORES.md](SCORES.md).
+
+
+### Streamed search and estimated pp-ranked recent scores
+
+Warm `osu search` now scans the **existing verified, readable JSONL** directly
+without loading every difficulty into memory. Run `osu search 'Kobaryo'
+--timings` to compare it with the previous indexed search on your machine.
+
+`osu scores pp-top --mode taiko --window 50 --limit 10` selects the most recent
+50 matching saved plays and **ranks that window** by estimated legacy pp; it
+is **not an all-time pp leaderboard**. By default it keeps the top estimated
+result per player/map/played-mode/mod combination; `--all-plays` includes
+repeated attempts. Missing maps or unsupported scores are skipped. See
+[SEARCH.md](SEARCH.md) and [SCORES.md](SCORES.md).
+
+
+### Current PP/SR accuracy (July 2026 update)
+
+The April 2026 published `rosu-pp-py` predates osu!'s July 2026 pp/star
+recalculation for standard, taiko and catch. `osu scores pp` and `pp-top`
+identify their local numbers as **older-formula estimates**. For a bounded
+live reference, use `osu scores pp --mode taiko --limit 5 --official` to show
+current website SR and currently awarded pp where a matching submitted score
+exists. Details and limitations: [SCORES.md](SCORES.md).
+
+
+### Track PP/SR updates (opt in)
+
+`osu pp-engine check` compares the latest official osu! difficulty-folder
+commits and latest published `rosu-pp-py` package version. `osu pp-engine
+status` shows the last checked report offline. To check approximately weekly
+before an `osu` launch: `osu pp-engine watch enable`. This does **not**
+automatically download, build or install unknown code; `ppy/osu`'s C# source is
+not a drop-in replacement for the Python Rust port. See [PP_ENGINE.md](PP_ENGINE.md).

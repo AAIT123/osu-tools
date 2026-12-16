@@ -146,7 +146,7 @@ def sync(data: CollectionsDB, by_md5: dict[str, Beatmap], *, operations=('sync',
     # classification. It is *not* inferred from a .osu file's native mode.
     # When enabled, the declared convert also belongs in that mode's aggregate.
     # Other non-native members of the aggregate remain excluded/diagnosed.
-    convert_exceptions = {name: set() for _, name in MODE_GROUPS.values()}
+    convert_exceptions: dict[str, set] = {name: set() for _, name in MODE_GROUPS.values()}
     if policy.convert_into_mode_all:
         for convert_name in policy.root_sources:
             if convert_name not in CONVERT:
@@ -214,7 +214,7 @@ def sync(data: CollectionsDB, by_md5: dict[str, Beatmap], *, operations=('sync',
     if 'modes' in chosen:
         root = target('all')
         if root:
-            buckets = {mode: [] for mode in MODE_GROUPS}
+            buckets: dict[str, list] = {mode: [] for mode in MODE_GROUPS}
             for h in root.hashes:
                 bm = by_key.get(h.lower())
                 if bm is not None:

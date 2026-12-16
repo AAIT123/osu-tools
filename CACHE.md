@@ -30,3 +30,16 @@ osu collections sync --timings
 `--refresh-cache` can reprocess the score index too, so compare the separate
 `beatmaps` and `scores` timings. These commands are dry runs unless you add
 `--apply`; there is no background service or API request.
+
+
+## Streaming search path
+
+The offline `osu search` command reads the **same readable beatmap JSONL
+index** via a streaming iterator and verifies its digest, row count, and source
+fingerprint before returning any result. This avoids constructing the entire
+in-memory beatmap lookup for a search that needs only a few results. A damaged
+index is rebuilt and searched again, and no opaque secondary cache format or
+background process is introduced. Collection sync and local pp still use the
+full lookup when needed. Use `osu search 'Kobaryo' --timings` to measure the
+actual effect on your machine; times depend strongly on disk speed and library
+size.

@@ -37,6 +37,7 @@ HOUR = 3600
 MAX_UNPACKED = 4 * 1024 ** 3
 MAX_MEMBERS = 10_000
 FOLDER_ID = re.compile(r'(\d+)(?: |$)')
+OSZ_ID = re.compile(r'(\d+)(?: |\.osz$)', re.IGNORECASE)
 LOOPBACK = ('127.0.0.1', 'localhost', '::1')
 
 # From each service's own documentation (December 2026), not tested by us against the live
@@ -101,6 +102,22 @@ class Limiter:
     def backoff(self, seconds):
         with self.lock:
             self.next = max(self.next, self.clock() + seconds)
+
+
+class Throttle:
+    """One bandwidth cap shared by every download: paces them together to `rate` bytes/second."""
+
+    def __init__(self, rate, *, clock=time.monotonic, sleep=time.sleep):
+        self.rate, self.clock, self.sleep = float(rate), clock, sleep
+        self.next, self.lock = 0.0, threading.Lock()
+
+    def consume(self, nbytes):
+        with self.lock:
+            now = self.clock()
+            start = max(self.next, now)
+            self.next = start + nbytes / self.rate
+        if start > now:
+            self.sleep(start - now)
 
 
 # ---------------------------------------------------------------------------- sources
@@ -245,7 +262,7 @@ class OfficialSource:
                       f'({self.per_hour}/hour, kept across runs to protect your account)', flush=True)
             self.sleep(min(wait, 30))
 
-    def download(self, set_id, video, dest, timeout=180):
+    def download(self, set_id, video, dest, timeout=180, throttle=None):
         page = f'{self.base}/beatmapsets/{set_id}'
         request = urllib.request.Request(page + '/download' + ('' if video else '?noVideo=1'),
                                          headers={'User-Agent': UA, 'Referer': page})
@@ -261,7 +278,7 @@ class OfficialSource:
                 target = urllib.parse.urljoin(request.full_url, location)
                 if urllib.parse.urlparse(target).scheme != urllib.parse.urlparse(self.base).scheme:
                     raise Failure('invalid', 'download redirected to a different scheme') from None
-                _stream(urllib.request.Request(target, headers={'User-Agent': UA}), dest, timeout)
+                _stream(urllib.request.Request(target, headers={'User-Agent': UA}), dest, timeout, throttle=throttle)
                 return
             raise _http_failure(code, retry) from None
         except (OSError, http.client.HTTPException) as exc:
@@ -270,7 +287,7 @@ class OfficialSource:
             if 'html' in response.headers.get('Content-Type', '').lower():
                 raise Failure('auth', 'got a web page instead of a download '
                                       '(session expired, or the site refused the request)')
-            _copy(response, dest)
+            _copy(response, dest, throttle)
 
 
 class _NoRedirect(urllib.request.HTTPRedirectHandler):
@@ -295,18 +312,26 @@ def _http_failure(code, retry_after=None, *, missing=(404, 410), blocked_kind='a
     return Failure('unavailable', f'http {code}')
 
 
-def _copy(response, dest):
+def _copy(response, dest, throttle=None):
+    expected = response.headers.get('Content-Length')
+    written = 0
     try:
         with open(dest, 'wb') as handle:
-            shutil.copyfileobj(response, handle)
+            while chunk := response.read(64 * 1024):
+                if throttle:
+                    throttle.consume(len(chunk))
+                handle.write(chunk)
+                written += len(chunk)
     except (OSError, http.client.HTTPException) as exc:
         raise Failure('unavailable', type(exc).__name__) from exc
+    if expected and expected.isdigit() and written != int(expected):
+        raise Failure('unavailable', f'download cut short ({written} of {expected} bytes)')
 
 
-def _stream(request, dest, timeout, *, missing=(404, 410), blocked_kind='auth'):
+def _stream(request, dest, timeout, *, missing=(404, 410), blocked_kind='auth', throttle=None):
     try:
         with urllib.request.urlopen(request, timeout=timeout) as response:
-            _copy(response, dest)
+            _copy(response, dest, throttle)
     except urllib.error.HTTPError as exc:
         retry = _retry_after(exc)
         exc.close()
@@ -315,11 +340,11 @@ def _stream(request, dest, timeout, *, missing=(404, 410), blocked_kind='auth'):
         raise Failure('unavailable', type(exc).__name__) from exc
 
 
-def download_via_mirror(mirror, set_id, video, dest, timeout=180):
+def download_via_mirror(mirror, set_id, video, dest, timeout=180, throttle=None):
     mirror.limiter.wait()
     request = urllib.request.Request(mirror.url(set_id, video), headers={'User-Agent': UA})
     try:
-        _stream(request, dest, timeout, missing=mirror.missing, blocked_kind='blocked')
+        _stream(request, dest, timeout, missing=mirror.missing, blocked_kind='blocked', throttle=throttle)
     except Failure as failure:
         if failure.kind == 'ratelimited':
             mirror.limiter.backoff(failure.retry_after or 60)
@@ -338,6 +363,10 @@ def local_inventory(osu_root, songs):
             if entry.is_dir():
                 names.add(entry.name)
                 found = FOLDER_ID.match(entry.name)
+                if found:
+                    ids.add(int(found.group(1)))
+            elif entry.name.lower().endswith('.osz'):  # handed over, not imported yet
+                found = OSZ_ID.match(entry.name)
                 if found:
                     ids.add(int(found.group(1)))
     database = Path(osu_root) / 'osu!.db'
@@ -510,6 +539,43 @@ def _member_name(info):
     return name
 
 
+def check_archive(archive):
+    """Raise Failure unless this is a sound beatmap archive. Reads every member, because an .osz
+    that osu! cannot import can leave its import screen stuck."""
+    try:
+        with zipfile.ZipFile(archive) as bundle:
+            members = bundle.infolist()
+            if len(members) > MAX_MEMBERS:
+                raise Failure('invalid', 'archive has too many files')
+            if sum(info.file_size for info in members) > MAX_UNPACKED:
+                raise Failure('invalid', 'archive unpacks to an unreasonable size')
+            if not any(info.filename.lower().endswith('.osu') for info in members):
+                raise Failure('invalid', 'archive has no .osu files')
+            broken = bundle.testzip()
+            if broken:
+                raise Failure('invalid', f'corrupt file in archive: {broken}')
+    except zipfile.BadZipFile as exc:
+        raise Failure('invalid', f'bad zip: {exc}') from exc
+    except (RuntimeError, NotImplementedError) as exc:
+        raise Failure('invalid', f'unsupported archive: {exc}') from exc
+
+
+def install_osz(archive, item, songs, scratch):
+    """Hand the verified .osz to osu! by placing it in Songs, where the game imports it on its own."""
+    check_archive(archive)
+    final = songs / (folder_name(item) + '.osz')
+    if final.exists() or (songs / folder_name(item)).exists():
+        return 'present'
+    staging = songs / f'.{final.name}.part'  # same folder, so the final rename is atomic
+    try:
+        shutil.move(str(archive), str(staging))
+        os.rename(staging, final)
+    except OSError as exc:
+        staging.unlink(missing_ok=True)
+        raise Failure('unavailable', f'could not place it in Songs: {exc}') from exc
+    return 'new'
+
+
 def install(archive, item, songs, scratch):
     """Unpack to a staging folder, then move it into Songs in one rename. Returns 'new'/'present'."""
     stage = scratch / f"stage-{item['id']}"
@@ -599,6 +665,9 @@ class Options:
     mirrors: list = field(default_factory=list)
     official: object = None
     clock: object = time.monotonic
+    install_as: str = 'osz'            # osz: hand the archive to osu!; folder: unpack it ourselves
+    throttle: object = None
+    game_check: object = None          # callable: is osu! now running from this install?
 
 
 @dataclass
@@ -638,16 +707,16 @@ class Run:
                 if source is self.o.official:
                     if source.disabled or not source.acquire(block=self.o.sources == 'official'):
                         continue
-                    call = lambda s=source: s.download(item['id'], self.o.video, archive)  # noqa: E731
+                    call = lambda s=source: s.download(item['id'], self.o.video, archive, throttle=self.o.throttle)  # noqa: E731
                 elif source.usable(self.o.clock()) and source.supports(self.o.video):
-                    call = lambda s=source: download_via_mirror(s, item['id'], self.o.video, archive)  # noqa: E731
+                    call = lambda s=source: download_via_mirror(s, item['id'], self.o.video, archive, throttle=self.o.throttle)  # noqa: E731
                 else:
                     continue
                 tried = True
                 try:
                     call()
                     size = archive.stat().st_size
-                    install(archive, item, self.o.songs, self.o.scratch)
+                    (install_osz if self.o.install_as == 'osz' else install)(archive, item, self.o.songs, self.o.scratch)
                 except Failure as failure:
                     failures.append((source.name, failure))
                     self.handle_failure(source, failure)
@@ -690,6 +759,9 @@ class Run:
             free = shutil.disk_usage(self.o.songs).free / 1e9
             if free < self.o.min_free_gb:
                 self.stop_reason = f'only {free:.1f} GB free (limit {self.o.min_free_gb:g})'
+                break
+            if self.o.game_check and self.o.game_check():
+                self.stop_reason = 'osu! was started from this install; stopping so Songs is not changed under it'
                 break
             if self.o.max_gb and fresh_bytes / 1e9 >= self.o.max_gb:
                 self.stop_reason = f'reached the {self.o.max_gb:g} GB budget'
@@ -817,7 +889,11 @@ def _parser():
                      help='official needs your osu_session cookie ($OSU_SESSION or ~/.config/osu-tools/session)')
     how.add_argument('--video', action='store_true', help='with video (much larger)')
     how.add_argument('--mirrors', help='comma-separated mirror names to use (see mirrors.json / --probe)')
-    how.add_argument('--workers', type=int, default=3)
+    how.add_argument('--workers', type=int, default=3, help='parallel downloads (default 3)')
+    how.add_argument('--max-mbps', type=float, default=0, metavar='N',
+                     help='cap total download speed at N megabits/s so there is room left to play (default: no cap)')
+    how.add_argument('--install-as', choices=['osz', 'folder'], default='osz',
+                     help='osz: put the .osz in Songs and let osu! import it (default); folder: unpack it ourselves')
     how.add_argument('--delay', type=float, default=1.5, help='seconds between requests to one mirror')
     how.add_argument('--official-per-hour', type=int, default=150)
     how.add_argument('--official-interval', type=float, default=21.0, help='seconds between official requests')
@@ -883,6 +959,7 @@ def main_fetch(argv=None, *, client=None, official_base=OFFICIAL_BASE, out=print
     ids, beatmaps, note = local_inventory(osu_root, songs)
     if note:
         out(f'note: {note}')
+    out(f'Target: {songs}' + (f' (install: {name})' if (name := _install_name(osu_root)) else ''))
     if client is None and (args.ranked or args.loved or args.played or args.collection):
         from .api import Client
         client = Client()
@@ -949,19 +1026,32 @@ def main_fetch(argv=None, *, client=None, official_base=OFFICIAL_BASE, out=print
         return 0
 
     try:
-        if not args.force and game_is_running():
-            raise FetchError('osu! appears to be running; close it first (or pass --force)')
+        if not args.force and game_is_running(install=osu_root):
+            raise FetchError('osu! appears to be running from this install; close it first (or pass --force). '
+                             'An osu! running from a different install is fine.')
     except SafetyError as exc:
         raise FetchError(str(exc)) from exc
+
+    def game_check():
+        try:
+            return game_is_running(install=osu_root)
+        except SafetyError:
+            return True
     scratch = songs.parent / '.osu-tools-fetch'
     with RunLock(scratch / 'lock'):
         for stale in scratch.glob('stage-*'):
             shutil.rmtree(stale, ignore_errors=True)
         for stale in scratch.glob('*.osz'):
             stale.unlink(missing_ok=True)
+        for stale in songs.glob('.*.osz.part'):
+            stale.unlink(missing_ok=True)
         options = Options(songs=songs, scratch=scratch, sources=args.source, video=args.video,
                           workers=max(1, args.workers), min_free_gb=args.min_free_gb, max_gb=args.max_gb,
-                          mirrors=mirrors, official=official)
+                          mirrors=mirrors, official=official, install_as=args.install_as,
+                          throttle=Throttle(args.max_mbps * 125_000) if args.max_mbps > 0 else None,
+                          game_check=None if args.force else game_check)
+        cap = f'{args.max_mbps:g} Mbit/s' if args.max_mbps > 0 else 'no cap (--max-mbps N leaves room to play)'
+        out(f'Downloading {len(missing)} sets as {args.install_as} files | {options.workers} parallel | speed: {cap}')
         runner = Run(options, log, out)
         try:
             summary = runner.go(missing)
@@ -970,11 +1060,19 @@ def main_fetch(argv=None, *, client=None, official_base=OFFICIAL_BASE, out=print
             out('\nInterrupted. Run again to continue; finished sets are skipped.')
             return 130
     out(f"\nDownloaded {summary['ok']}/{summary['attempted']} sets, {summary['bytes'] / 1e9:.2f} GB. "
-        f'Open osu! to import them.')
+        f'Open osu! to import them' + (' (F5 on song select if it does not start by itself).' if args.install_as == 'osz' else '.'))
     if summary['stopped']:
         out(f"Stopped early: {summary['stopped']}. Nothing was marked failed for that; run again later.")
         return 2
     return 0
+
+
+def _install_name(osu_root):
+    from . import installs
+    try:
+        return next((n for n, f in installs.load().items() if installs.same(f, osu_root)), None)
+    except installs.InstallError:
+        return None
 
 
 def _show_status(out):

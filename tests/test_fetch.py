@@ -11,6 +11,7 @@ import re
 import subprocess
 import tempfile
 import threading
+import time
 import unittest
 import urllib.parse
 import zipfile
@@ -143,9 +144,11 @@ class Base(unittest.TestCase):
     def item(self, set_id=200, artist='Artist', title='Song'):
         return {'id': set_id, 'artist': artist, 'title': title}
 
-    def run_items(self, items, *, mirrors=(), official=None, sources='mirrors', video=False, **extra):
+    def run_items(self, items, *, mirrors=(), official=None, sources='mirrors', video=False,
+                  install_as='folder', **extra):
         options = Options(songs=self.songs, scratch=self.scratch, sources=sources, video=video, workers=1,
-                          min_free_gb=0, mirrors=list(mirrors), official=official, clock=self.clock, **extra)
+                          min_free_gb=0, mirrors=list(mirrors), official=official, clock=self.clock,
+                          install_as=install_as, **extra)
         log = FailureLog(self.cache / 'failures.json', clock=self.clock)
         runner = Run(options, log, self.lines.append)
         return runner, log, runner.go(items)
@@ -306,6 +309,88 @@ class MirrorTests(Base):
         summary = Run(options, FailureLog(None), self.lines.append).go(items)
         self.assertEqual(summary['attempted'], 0)
         self.assertIn('GB free', summary['stopped'])
+
+
+class OszHandOverTests(Base):
+    """The default: the verified .osz goes into Songs and osu! imports it itself."""
+
+    def corrupt_osz(self):
+        buffer = io.BytesIO()
+        with zipfile.ZipFile(buffer, 'w', zipfile.ZIP_STORED) as bundle:
+            bundle.writestr('map.osu', b'osu file format v14')
+            bundle.writestr('audio.mp3', b'A' * 200)
+        return buffer.getvalue().replace(b'A' * 200, b'B' * 100 + b'C' * 100)  # same length, wrong CRC
+
+    def test_the_archive_is_placed_in_songs_untouched(self):
+        mirror = self.mirror(self.site(mirror_responder({})))
+        _, _, summary = self.run_items([self.item()], mirrors=[mirror], install_as='osz')
+        self.assertEqual(summary['ok'], 1)
+        self.assertEqual([p.name for p in self.songs.iterdir()], ['200 Artist - Song.osz'])
+        self.assertEqual((self.songs / '200 Artist - Song.osz').read_bytes(), osz())
+        self.assertEqual(list(self.scratch.iterdir()), [])
+
+    def test_archives_osu_could_not_import_are_rejected_before_they_reach_songs(self):
+        cases = {'not a zip': mirror_responder({}, default='notzip'),
+                 'no .osu inside': mirror_responder({}, default='noosu'),
+                 'corrupt member': lambda path, headers: (200, {}, self.corrupt_osz())}
+        for label, responder in cases.items():
+            with self.subTest(label):
+                _, log, summary = self.run_items([self.item()], mirrors=[self.mirror(self.site(responder))],
+                                                 install_as='osz')
+                self.assertEqual(summary['ok'], 0)
+                self.assertEqual(log.entries['200']['kind'], 'transient')
+                self.assertEqual(list(self.songs.iterdir()), [])
+        self.assertIn('corrupt file in archive', log.entries['200']['detail'])
+
+    def test_an_existing_archive_or_unpacked_folder_is_left_alone(self):
+        mirror = self.mirror(self.site(mirror_responder({})))
+        (self.songs / '200 Artist - Song.osz').write_bytes(b'already here')
+        (self.songs / '201 Artist - Song').mkdir()
+        self.run_items([self.item(200), self.item(201)], mirrors=[mirror], install_as='osz')
+        self.assertEqual((self.songs / '200 Artist - Song.osz').read_bytes(), b'already here')
+        self.assertEqual(sorted(p.name for p in self.songs.iterdir()), ['200 Artist - Song.osz', '201 Artist - Song'])
+
+    def test_a_download_cut_short_is_detected_by_its_length(self):
+        mirror = self.mirror(self.site(mirror_responder({}, default='truncated')))
+        _, log, _ = self.run_items([self.item()], mirrors=[mirror], install_as='osz')
+        self.assertIn('cut short', log.entries['200']['detail'])
+
+    def test_pending_archives_count_as_already_wanted(self):
+        for name in ('123 Artist - Title.osz', '456.osz', 'junk.osz', '789 Not Ours.txt'):
+            (self.songs / name).write_bytes(b'x')
+        ids, _, _ = local_inventory(self.root, self.songs)
+        self.assertEqual(ids, {123, 456})
+
+
+class ThrottleTests(Base):
+    def test_a_shared_cap_spaces_out_chunks(self):
+        clock, sleeps = [0.0], []
+
+        def sleep(seconds):
+            sleeps.append(seconds)
+            clock[0] += seconds
+        throttle = fetch.Throttle(1000, clock=lambda: clock[0], sleep=sleep)
+        for _ in range(4):
+            throttle.consume(1000)  # 1000 bytes at 1000 B/s: one second each
+        self.assertEqual(sleeps, [1.0, 1.0, 1.0])  # the first chunk is free, then one second apiece
+
+    def test_idle_time_is_not_banked_into_a_burst(self):
+        clock, sleeps = [0.0], []
+        throttle = fetch.Throttle(1000, clock=lambda: clock[0], sleep=sleeps.append)
+        throttle.consume(1000)
+        clock[0] = 100.0  # a long pause
+        throttle.consume(1000)
+        throttle.consume(1000)
+        self.assertEqual(sleeps, [1.0])  # only the second chunk after the pause waits
+
+    def test_real_downloads_are_slowed_to_the_cap(self):
+        body = osz({'map.osu': b'x', 'audio.mp3': b'A' * 200_000})
+        site = self.site(lambda path, headers: (200, {}, body))
+        started = time.monotonic()
+        _, _, summary = self.run_items([self.item()], mirrors=[self.mirror(site)], install_as='osz',
+                                       throttle=fetch.Throttle(300_000))
+        self.assertEqual(summary['ok'], 1)
+        self.assertGreater(time.monotonic() - started, (len(body) - 64 * 1024) / 300_000 * 0.8)
 
 
 # ---------------------------------------------------------------------------- official
@@ -628,14 +713,14 @@ class CommandTests(ApiBase):
         self.assertGreater(len(self.api.paths('/api/v2/beatmapsets/search')), searches)
 
     def test_end_to_end_download_then_nothing_left_to_do(self):
-        code, _ = self.fetch('--ranked', '--year', '2026')
+        code, _ = self.fetch('--ranked', '--year', '2026', '--install-as', 'folder')
         self.assertEqual(code, 0)
         self.assertEqual(sorted(p.name for p in self.songs.iterdir()),
                          ['1 A1 - T1', '2 A2 - T2', '3 A3 - T3'])
         self.assertTrue((self.songs / '1 A1 - T1' / 'map.osu').is_file())
         requests = len(self.mirror_site.log)
         self.lines.clear()
-        code, text = self.fetch('--ranked', '--year', '2026')
+        code, text = self.fetch('--ranked', '--year', '2026', '--install-as', 'folder')
         self.assertIn('to download: 0', text)
         self.assertEqual(len(self.mirror_site.log), requests)
 
@@ -663,7 +748,7 @@ class CommandTests(ApiBase):
         make_osudb(self.root / 'osu!.db', [('a' * 32, 0, 4)])
         (self.songs / 'folder 0').mkdir()  # set 200 is present
         make_collections(self.root / 'collection.db', [('Farm', ['a' * 32, 'f' * 32, 'e' * 32])])
-        code, text = self.fetch('--collection', 'Farm')
+        code, text = self.fetch('--collection', 'Farm', '--install-as', 'folder')
         self.assertEqual(code, 0)
         self.assertIn('wanted: 2 | already have: 1 | to download: 1', text)
         self.assertIn('not on osu! anymore: 1', text)
@@ -702,6 +787,55 @@ class CommandTests(ApiBase):
         lock.write_text(str(dead.pid))
         self.assertEqual(self.fetch('--ranked', '--year', '2026')[0], 0)
         self.assertFalse(lock.exists())  # released afterwards
+
+    def test_default_run_hands_osz_files_to_osu_and_a_rerun_sees_them_as_pending(self):
+        code, text = self.fetch('--ranked', '--year', '2026')
+        self.assertEqual(code, 0)
+        self.assertEqual(sorted(p.name for p in self.songs.iterdir()),
+                         ['1 A1 - T1.osz', '2 A2 - T2.osz', '3 A3 - T3.osz'])
+        self.assertIn('F5 on song select', text)
+        self.assertIn('as osz files | 3 parallel | speed: no cap', text)
+        requests = len(self.mirror_site.log)
+        self.lines.clear()
+        _, text = self.fetch('--ranked', '--year', '2026')
+        self.assertIn('already have: 3 | to download: 0', text)
+        self.assertEqual(len(self.mirror_site.log), requests)
+
+    def test_the_target_install_and_the_speed_cap_are_announced(self):
+        from osu_tools import installs
+        installs.add('big', self.root)
+        _, text = self.fetch('--ranked', '--year', '2026', '--max-mbps', '8', '--workers', '2')
+        self.assertIn(f'Target: {self.songs} (install: big)', text)
+        self.assertIn('2 parallel | speed: 8 Mbit/s', text)
+
+    def test_leftover_partial_files_from_a_killed_run_are_cleaned_up(self):
+        (self.songs / '.9 Old - Run.osz.part').write_bytes(b'half')
+        self.fetch('--ranked', '--year', '2026', '--limit', '1')
+        self.assertFalse((self.songs / '.9 Old - Run.osz.part').exists())
+
+    def test_the_game_check_is_install_aware_at_start_and_repeated_during_the_run(self):
+        seen = []
+
+        def running(install=None):
+            seen.append(install)
+            return False
+        with patch('osu_tools.safety.game_is_running', side_effect=running):
+            self.fetch('--ranked', '--year', '2026')
+        self.assertGreaterEqual(len(seen), 2)  # once to start, then before each batch
+        self.assertTrue(all(Path(i) == self.root for i in seen))
+
+    def test_the_run_stops_when_osu_is_started_from_this_install_mid_run(self):
+        calls = [0]
+
+        def running(install=None):
+            calls[0] += 1
+            return calls[0] >= 3  # fine at the start and for the first batch, then osu! opens
+        self.search_pages = {None: ([('2026-06-10', i) for i in range(1, 16)], None)}
+        with patch('osu_tools.safety.game_is_running', side_effect=running):
+            code, text = self.fetch('--ranked', '--year', '2026', '--workers', '1', '--install-as', 'folder')
+        self.assertEqual(code, 2)
+        self.assertIn('osu! was started from this install', text)
+        self.assertEqual(len(list(self.songs.iterdir())), 10)  # one batch of ten, then it stopped
 
     def test_probe_reports_each_source_without_installing_anything(self):
         code, text = self.fetch('--probe')

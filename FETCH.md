@@ -13,8 +13,16 @@ osu fetch --probe                                           # test each source w
 osu fetch --status                                          # what failed, and why
 ```
 
-Close osu! first (it refuses to run otherwise; `--force` overrides). Afterwards open osu!, which imports the new
-folders. Every run is resumable: finished sets are skipped, and Ctrl-C is safe.
+Every run is resumable: finished sets are skipped, and Ctrl-C is safe. The first line of a run names the install it is
+filling (`Target: ... (install: big)`), so check that before a long job.
+
+## How the sets reach osu!
+By default (`--install-as osz`) each download is verified and then placed in `Songs` as `ID Artist - Title.osz`. osu!'s
+own documentation says to put `.osz` files in the `Songs` folder (or drag them onto the window): the game imports them
+and deletes the archives, and F5 on the song-select screen reprocesses if it does not start by itself. Verification
+reads every member of the archive, because an `.osz` osu! cannot import can leave its import screen stuck. Archives not
+yet imported count as already wanted, so a second run does not download them again. `--install-as folder` unpacks them
+into folders instead (paths are sanitised); osu! picks those up on its next scan.
 
 ## What to get
 | flag | meaning |
@@ -49,6 +57,22 @@ The API needs the same credentials as `osu profile` (`OSU_API_CLIENT_ID` / `OSU_
   for that run. That is about 3,600 sets per day at most, so it suits small jobs, not the whole library.
 * **`official-first`**: official while its limits allow, mirrors otherwise.
 
+## Parallelism, speed and rate limits
+* **Parallel**: `--workers` downloads at once (default 3), spread across the mirrors. Each mirror gets at least
+  `--delay` seconds (default 1.5) between requests, a 429 makes it back off by its `Retry-After`, and a mirror that
+  keeps failing is benched for 30 minutes. That keeps you well-behaved; it cannot promise a mirror never limits you.
+* **Bandwidth**: not capped by default, so a big run can fill your connection and lag online play. `--max-mbps N` caps
+  the *total* across all workers (e.g. `--max-mbps 60` on a 100 Mbit/s line).
+* **Official** downloads have their own, stricter limits (see above).
+
+## Playing while it runs
+Installs are separate folders, so playing one install while another is being filled does not touch its files. Before
+and during a run the tool checks whether osu! is running **from the install being filled** (it reads which
+`osu!.exe` file each running osu! loaded). Another install's osu! is ignored; one it cannot identify is assumed to be
+in the way, so it refuses to start, or stops between batches (nothing is lost; run again). `--force` turns the check
+off. The run fills the install that was active when it started, even if you `osu switch` later. Downloads compete
+with the game for bandwidth, so use `--max-mbps` if you play online meanwhile.
+
 `--video` asks for the version with video (much larger). Without it, a mirror that ignores the no-video request will
 still send the video version, and nothing here can tell the difference in advance.
 
@@ -60,9 +84,9 @@ still send the video version, and nothing here can tell the difference in advanc
 | `gone` | osu!'s site, with your session, said 404 | never, until `--retry-failed` |
 
 ## Safety
-* Downloads are unpacked into a staging folder and moved into `Songs` in one rename, so osu! never sees half a set.
-* Archive paths are sanitised (no `..`, no absolute paths), the unpacked size is capped, and an archive with no `.osu`
-  file is rejected.
+* A download is verified (valid zip, has `.osu` files, every member readable, sane size) and only then moved into `Songs`
+  in one rename, so osu! never sees half a file. A download cut short is caught by its length.
+* In `folder` mode archive paths are sanitised (no `..`, no absolute paths).
 * Stops between batches when free space drops below `--min-free-gb` (default 30) or `--max-gb` is reached. It prints an
   average size per set after the first batch so you can project the total.
 * One run per install at a time (lock file; a dead run's lock is taken over).
@@ -72,7 +96,10 @@ Tested (against local servers imitating each behaviour, plus ten injected bugs t
 selection and paging logic, retry/backoff, failure classification, the cookie never reaching the file server, hourly
 caps surviving restarts, safe unpacking, atomic install, budgets, locking, the running-game check.
 
-**Not tested against the real services**: the mirrors' actual URLs and responses, osu!'s download endpoint with a real
-session, the shape of the real `most_played` / `search` responses beyond what their documentation says, and whether
-osu!stable imports folders placed in `Songs` the way this assumes. Run `--probe` and a small `--limit 3` job before a
-big one.
+Checked against the live services by the first user: `--probe` of hinai, osu.direct and Sayobot (zips delivered) and
+the official session (logged in, redirects to the file server).
+
+**Not tested end to end against the real services**: a full download and import in osu! itself, the shape of the real
+`most_played` / `search` responses beyond what their documentation says, and the identification of a running osu! from
+its memory maps on Wine (if your osu! cannot be identified, the tool plays it safe and treats it as in the way). Run a
+small `--limit 3` job first.

@@ -19,10 +19,27 @@ def sha256(path: Path) -> str:
     return h.hexdigest()
 
 
-def game_is_running() -> bool:
+def _install_of(entry: Path):
+    """Folder the process's osu!.exe was loaded from (Wine maps the image from its Unix path),
+    or None when that cannot be told."""
+    try:
+        maps = (entry / 'maps').read_bytes()
+    except OSError:
+        return None
+    for line in maps.splitlines():
+        fields = line.split(None, 5)
+        if len(fields) == 6 and fields[5].lower().endswith(b'/osu!.exe'):
+            return os.path.realpath(os.fsdecode(fields[5])).rsplit('/', 1)[0]
+    return None
+
+
+def game_is_running(install=None) -> bool:
+    """Is osu! running? With `install`, a process positively identified as running from a
+    different folder does not count; one that cannot be identified always does."""
     proc = Path('/proc')
     if not proc.exists():
         raise SafetyError('Cannot check /proc for osu!.exe; refusing a database write')
+    mine = os.path.realpath(install) if install else None
     for entry in proc.iterdir():
         if not entry.name.isdigit():
             continue
@@ -32,7 +49,9 @@ def game_is_running() -> bool:
         except (OSError, PermissionError):
             continue
         if b'osu!.exe' in comm or b'osu!.exe' in cmd:
-            return True
+            where = _install_of(entry) if mine else None
+            if mine is None or where is None or where == mine:
+                return True
     return False
 
 

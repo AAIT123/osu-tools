@@ -64,6 +64,12 @@ The API needs the same credentials as `osu profile` (`OSU_API_CLIENT_ID` / `OSU_
 * **Bandwidth**: not capped by default, so a big run can fill your connection and lag online play. `--max-mbps N` caps
   the *total* across all workers (e.g. `--max-mbps 60` on a 100 Mbit/s line).
 * **Official** downloads have their own, stricter limits (see above).
+* **osu! API (the listing that `--dry-run` also does)**: requests start at least `--api-delay` seconds apart (default 1.2,
+  so under 60 a minute, which is what osu!'s documentation asks of API clients). Going faster is allowed but warned about,
+  because exceeding it may get your API token revoked. One budget is shared by `--ranked/--loved`, `--played` and
+  `--collection`, and a 429 is retried with a growing wait. A listing without a date range prints the total after the
+  first page and an estimated time. Listings are cached for 12 hours, so a real run right after a dry run does not list
+  again (`--refresh` forces it).
 
 ## Playing while it runs
 Installs are separate folders, so playing one install while another is being filled does not touch its files. Before

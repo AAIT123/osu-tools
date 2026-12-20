@@ -397,11 +397,15 @@ def _item(data):
     return {'id': int(data['id']), 'artist': data.get('artist') or '', 'title': data.get('title') or ''}
 
 
-def list_sets(client, status, since, *, delay=0.3, sleep=time.sleep, progress=lambda n: None):
+def list_sets(client, status, since, *, delay=1.2, sleep=time.sleep, pacer=None,
+              progress=lambda n, total=None: None):
     """Sets with this status, newest first. Stops paging once results are older than `since`
-    (YYYY-MM-DD), since the listing is sorted by ranked date."""
+    (YYYY-MM-DD), since the listing is sorted by ranked date. Requests start at least `delay`
+    seconds apart (osu! asks API clients to stay under 60 per minute)."""
+    pacer = pacer or Limiter(delay, sleep=sleep)
     items, cursor = [], None
     while True:
+        pacer.wait()
         params = {'s': status, 'sort': 'ranked_desc', 'nsfw': 'true'}
         if cursor:
             params['cursor_string'] = cursor
@@ -414,19 +418,21 @@ def list_sets(client, status, since, *, delay=0.3, sleep=time.sleep, progress=la
                 older = True
                 break
             items.append(_item(entry))
-        progress(len(items))
+        progress(len(items), data.get('total'))
         cursor = data.get('cursor_string')
         if older or not batch or not cursor:
             return items
-        sleep(delay)
 
 
-def played_sets(client, user, *, delay=0.3, sleep=time.sleep):
+def played_sets(client, user, *, delay=1.2, sleep=time.sleep, pacer=None):
+    pacer = pacer or Limiter(delay, sleep=sleep)
+    pacer.wait()
     info = client.user(user)
     if not info:
         raise FetchError(f"No osu! user named '{user}'")
     seen, items, offset = set(), [], 0
     for _ in range(1000):
+        pacer.wait()
         batch = api_get(client, f"users/{info['id']}/beatmapsets/most_played",
                         {'limit': 100, 'offset': offset}, sleep=sleep) or []
         if not batch:
@@ -437,13 +443,13 @@ def played_sets(client, user, *, delay=0.3, sleep=time.sleep):
                 seen.add(data['id'])
                 items.append(_item(data))
         offset += len(batch)
-        sleep(delay)
     return items
 
 
-def collection_sets(client, collection, beatmaps, lookup_cache, *, delay=0.25, sleep=time.sleep):
+def collection_sets(client, collection, beatmaps, lookup_cache, *, delay=1.2, sleep=time.sleep, pacer=None):
     """(sets, unresolved count). Maps osu! already knows resolve offline; the rest are looked up
     by checksum once and remembered in lookup_cache (md5 -> info, or 0 for 'not on osu!')."""
+    pacer = pacer or Limiter(delay, sleep=sleep)
     items, seen, unresolved = [], set(), 0
     for raw in collection.hashes:
         md5 = raw.lower()
@@ -454,13 +460,13 @@ def collection_sets(client, collection, beatmaps, lookup_cache, *, delay=0.25, s
         elif md5 in lookup_cache:
             info = lookup_cache[md5] or None
         else:
+            pacer.wait()
             data = api_get(client, 'beatmaps/lookup', {'checksum': md5}, sleep=sleep)
             owner = (data or {}).get('beatmapset') or {}
             set_id = (data or {}).get('beatmapset_id') or owner.get('id')
             if set_id:
                 info = {'id': int(set_id), 'artist': owner.get('artist') or '', 'title': owner.get('title') or ''}
             lookup_cache[md5] = info or 0
-            sleep(delay)
         if not info:
             unresolved += 1
         elif info['id'] not in seen:
@@ -895,6 +901,8 @@ def _parser():
     how.add_argument('--install-as', choices=['osz', 'folder'], default='osz',
                      help='osz: put the .osz in Songs and let osu! import it (default); folder: unpack it ourselves')
     how.add_argument('--delay', type=float, default=1.5, help='seconds between requests to one mirror')
+    how.add_argument('--api-delay', type=float, default=1.2, metavar='S',
+                     help='minimum seconds between osu! API requests while listing (osu! asks for under 60 a minute)')
     how.add_argument('--official-per-hour', type=int, default=150)
     how.add_argument('--official-interval', type=float, default=21.0, help='seconds between official requests')
     limits = parser.add_argument_group('limits and safety')
@@ -927,6 +935,10 @@ def main_fetch(argv=None, *, client=None, official_base=OFFICIAL_BASE, out=print
     selected = args.ranked or args.loved or args.played or args.collection
     if args.status:
         return _show_status(out)
+    if 0 <= args.api_delay < 1.0:
+        out(f'warning: osu! asks API clients to stay under 60 requests a minute; --api-delay {args.api_delay:g} '
+            'is faster than that and risks your API token being revoked')
+    pacer = Limiter(args.api_delay)
     if not (selected or args.probe):
         parser.error('choose what to get: --ranked/--loved (with --year/--since), --played or --collection')
     if (args.ranked or args.loved) and not (args.since or args.year or args.all_time):
@@ -971,8 +983,14 @@ def main_fetch(argv=None, *, client=None, official_base=OFFICIAL_BASE, out=print
 
         def build(status=status, listed=listed):
             listed.append(True)
-            return list_sets(client, status, since,
-                             progress=lambda n: print(f'\r{status}: {n} sets listed', end='', flush=True))
+
+            def progress(n, total=None):
+                text = f'\r{status}: {n} sets listed'
+                if total and not since and n < total:
+                    minutes = -(-(total - n) // 50) * args.api_delay / 60  # pages of 50, one request each
+                    text += f' of {total} (about {minutes:.0f} min left)'
+                print(text + '   ', end='', flush=True)
+            return list_sets(client, status, since, pacer=pacer, progress=progress)
         wanted += _cached(cache / key, args.refresh, build)
         if listed:
             print()
@@ -984,7 +1002,7 @@ def main_fetch(argv=None, *, client=None, official_base=OFFICIAL_BASE, out=print
             user = player_from_header(database) if database.is_file() else None
         if not user:
             parser.error('--played needs --user (osu!.db has no player name)')
-        wanted += played_sets(client, user)
+        wanted += played_sets(client, user, pacer=pacer)
     if args.collection:
         collections = load_collections(osu_root / 'collection.db')
         lookups_path = cache / 'fetch-lookups.json'
@@ -995,7 +1013,7 @@ def main_fetch(argv=None, *, client=None, official_base=OFFICIAL_BASE, out=print
                 if not found:
                     known = ', '.join(c.name for c in collections.collections) or 'none'
                     raise FetchError(f"No collection named '{name}' (found: {known})")
-                items, missed = collection_sets(client, found, beatmaps, lookups)
+                items, missed = collection_sets(client, found, beatmaps, lookups, pacer=pacer)
                 wanted += items
                 unresolved += missed
         finally:

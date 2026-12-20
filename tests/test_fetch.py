@@ -45,7 +45,7 @@ class Site:
                 if length:
                     self.rfile.read(length)
                 seen = {k.lower(): v for k, v in self.headers.items()}
-                outer.log.append({'path': self.path, 'headers': seen})
+                outer.log.append({'path': self.path, 'headers': seen, 't': time.monotonic()})
                 status, headers, body = outer.respond(self.path, seen)
                 headers = dict(headers)
                 headers.setdefault('Content-Length', str(len(body)))
@@ -549,7 +549,7 @@ class ApiBase(Base):
                 return 429, {}, b''
             sets, cursor = self.search_pages[query.get('cursor_string')]
             body = {'beatmapsets': [{'id': i, 'artist': f'A{i}', 'title': f'T{i}', 'ranked_date': f'{d}T00:00:00Z'}
-                                    for d, i in sets], 'cursor_string': cursor}
+                                    for d, i in sets], 'cursor_string': cursor, 'total': 5}
             return 200, {}, json.dumps(body).encode()
         if url.path == '/api/v2/users/someone/osu':
             return 200, {}, json.dumps({'id': 7, 'username': 'someone'}).encode()
@@ -576,6 +576,41 @@ class SelectorTests(ApiBase):
         items = list_sets(self.client, 'ranked', '2026-01-01', delay=0, sleep=lambda s: None)
         self.assertEqual([i['id'] for i in items], [1, 2, 3])
         self.assertEqual(len(self.api.paths('/api/v2/beatmapsets/search')), 2)  # page 3 never requested
+
+    def test_requests_start_at_least_the_delay_apart_whatever_the_latency(self):
+        clock, sleeps = [0.0], []
+
+        def sleep(seconds):
+            sleeps.append(seconds)
+            clock[0] += seconds
+        pacer = Limiter(1.2, clock=lambda: clock[0], sleep=sleep)
+        list_sets(self.client, 'ranked', None, pacer=pacer)
+        self.assertEqual(len(sleeps), 2)  # three pages: the first is free, the others each wait a full delay
+        played_sets(self.client, 'someone', pacer=pacer)
+        self.assertEqual(len(sleeps), 5)  # then the user lookup and two pages, still one delay apart
+        for waited in sleeps:
+            self.assertAlmostEqual(waited, 1.2)
+
+    def test_a_pacer_is_shared_by_listings_and_lookups_in_one_run(self):
+        clock, sleeps = [0.0], []
+
+        def sleep(seconds):
+            sleeps.append(seconds)
+            clock[0] += seconds
+        pacer = Limiter(2.0, clock=lambda: clock[0], sleep=sleep)
+        collection = SimpleNamespace(hashes=['f' * 32, 'e' * 32])
+        collection_sets(self.client, collection, {}, {}, pacer=pacer)
+        list_sets(self.client, 'ranked', '2026-01-01', pacer=pacer)
+        self.assertEqual(len(sleeps), 3)  # 2 lookups + 2 pages is 4 requests, 3 gaps, all a full delay
+        for waited in sleeps:
+            self.assertAlmostEqual(waited, 2.0)
+
+    def test_progress_reports_the_total_so_an_eta_can_be_shown(self):
+        seen = []
+        list_sets(self.client, 'ranked', None, delay=0, sleep=lambda s: None,
+                  progress=lambda n, total=None: seen.append((n, total)))
+        self.assertEqual(seen[0], (2, 5))
+        self.assertEqual(seen[-1], (5, 5))
 
     def test_rate_limited_pages_are_retried(self):
         self.flaky[0] = 2
@@ -681,7 +716,7 @@ class CommandTests(ApiBase):
     def fetch(self, *argv):
         buffer = io.StringIO()
         with contextlib.redirect_stdout(buffer):
-            code = main_fetch(['--songs', str(self.songs), '--delay', '0', '--min-free-gb', '0', *argv],
+            code = main_fetch(['--songs', str(self.songs), '--delay', '0', '--api-delay', '0', '--min-free-gb', '0', *argv],
                               client=self.client, out=self.lines.append)
         return code, '\n'.join(self.lines)
 
@@ -695,6 +730,35 @@ class CommandTests(ApiBase):
         self.assertIn('choose what to get', self.parser_error())
         self.assertIn('--year or --since', self.parser_error('--ranked'))
         self.assertIn('2026-06-01', self.parser_error('--ranked', '--since', 'June'))
+
+    def test_the_dry_run_listing_is_paced_by_api_delay(self):
+        main_fetch(['--songs', str(self.songs), '--ranked', '--all-time', '--dry-run', '--api-delay', '0.25'],
+                   client=self.client, out=self.lines.append)
+        starts = [entry['t'] for entry in self.api.log if entry['path'].startswith('/api/v2/beatmapsets/search')]
+        self.assertEqual(len(starts), 3)
+        gaps = [b - a for a, b in zip(starts, starts[1:], strict=False)]
+        self.assertTrue(all(gap >= 0.22 for gap in gaps), gaps)
+
+    def test_combined_selectors_share_one_request_budget(self):
+        make_collections(self.root / 'collection.db', [('Farm', ['f' * 32])])
+        main_fetch(['--songs', str(self.songs), '--ranked', '--all-time', '--collection', 'Farm', '--dry-run',
+                    '--api-delay', '0.25'], client=self.client, out=self.lines.append)
+        api = [e for e in self.api.log if e['path'].startswith(('/api/v2/beatmapsets/search', '/api/v2/beatmaps/lookup'))]
+        self.assertEqual([e['path'].split('?')[0] for e in api[-2:]],
+                         ['/api/v2/beatmapsets/search', '/api/v2/beatmaps/lookup'])
+        gaps = [b['t'] - a['t'] for a, b in zip(api, api[1:], strict=False)]
+        self.assertTrue(all(gap >= 0.22 for gap in gaps), gaps)  # including the gap between the two selectors
+
+    def test_a_delay_faster_than_osu_asks_for_is_warned_about(self):
+        _, text = self.fetch('--ranked', '--all-time', '--dry-run', '--api-delay', '0.5')
+        self.assertIn('stay under 60 requests a minute', text)
+        self.lines.clear()  # the listing is cached now, so a run at the default delay makes no API calls
+        main_fetch(['--songs', str(self.songs), '--ranked', '--all-time', '--dry-run'],
+                   client=self.client, out=self.lines.append)
+        self.assertNotIn('stay under 60', '\n'.join(self.lines))
+
+    def test_the_default_api_delay_is_within_the_documented_limit(self):
+        self.assertGreaterEqual(fetch._parser().parse_args(['--probe']).api_delay, 1.0)
 
     def test_dry_run_reports_and_downloads_nothing(self):
         (self.songs / '1 A1 - T1').mkdir()

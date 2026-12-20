@@ -263,6 +263,59 @@ class MirrorTests(Base):
         self.run_items([self.item(200)], mirrors=[self.mirror(site)])
         self.assertEqual(site.log[0]['headers']['user-agent'], fetch.UA)
 
+    def test_sets_are_spread_across_the_mirrors_by_id(self):
+        sites = [self.site(mirror_responder({})) for _ in range(3)]
+        mirrors = [self.mirror(site, f'm{i}') for i, site in enumerate(sites)]
+        self.run_items([self.item(i) for i in range(300, 312)], mirrors=mirrors)
+        self.assertEqual([len(site.log) for site in sites], [4, 4, 4])
+
+    def test_a_failing_first_choice_falls_through_in_rotation_order(self):
+        sites = [self.site(mirror_responder({}, default=d)) for d in ('ok', '404', 'ok')]
+        mirrors = [self.mirror(site, f'm{i}') for i, site in enumerate(sites)]
+        self.run_items([self.item(301)], mirrors=mirrors)  # 301 % 3 == 1: m1 first, then m2, then m0
+        self.assertEqual([len(site.log) for site in sites], [0, 1, 1])
+
+    def limited_pair(self, retry_after=120):
+        """Mirror A rate-limits everything; B works. Sleeps are recorded, never performed."""
+        sleeps = []
+        limited = self.site(lambda path, headers: (429, {'Retry-After': str(retry_after)}, b''))
+        good = self.site(mirror_responder({}))
+        a = Mirror('a', limited.base + '/d/{id}', limited.base + '/d/{id}n', Limiter(0, sleep=sleeps.append))
+        b = Mirror('b', good.base + '/d/{id}', good.base + '/d/{id}n', Limiter(0, sleep=sleeps.append))
+        return a, b, limited, good, sleeps
+
+    def test_a_mirror_that_is_backing_off_is_skipped_not_waited_for(self):
+        a, b, limited, good, sleeps = self.limited_pair()
+        # even ids try mirror A first (id % 2 == 0), so all three would have waited on A's Retry-After
+        _, _, summary = self.run_items([self.item(200), self.item(202), self.item(204)], mirrors=[a, b])
+        self.assertEqual(summary['ok'], 3)
+        self.assertEqual(len(limited.log), 1)  # asked once, then left alone while it backs off
+        self.assertEqual(len(good.log), 3)
+        self.assertEqual([s for s in sleeps if s > 15], [])
+
+    def test_with_only_one_mirror_a_short_backoff_is_waited_out(self):
+        sleeps, calls = [], [0]
+
+        def respond(path, headers):
+            calls[0] += 1
+            if calls[0] == 1:
+                return 429, {'Retry-After': '30'}, b''
+            return 200, {}, osz()
+        site = self.site(respond)
+        only = Mirror('only', site.base + '/d/{id}', site.base + '/d/{id}n', Limiter(0, sleep=sleeps.append))
+        _, log, summary = self.run_items([self.item(200), self.item(201)], mirrors=[only])
+        self.assertEqual(summary['ok'], 1)  # the first was rate limited, the second waited its turn
+        self.assertEqual(len(sleeps), 1)
+        self.assertAlmostEqual(sleeps[0], 30, delta=1)
+
+    def test_when_every_mirror_is_backing_off_for_long_the_run_stops_without_blaming_sets(self):
+        a, b, limited, good, sleeps = self.limited_pair(retry_after=3000)
+        b.video = b.novideo = limited.base + '/d/{id}'  # both mirrors now rate limit
+        _, log, summary = self.run_items([self.item(200), self.item(201), self.item(202), self.item(203)], mirrors=[a, b])
+        self.assertIn('unavailable or cooling down', summary['stopped'])
+        self.assertEqual(sorted(log.entries), ['200'])  # only the set that discovered the limit; the rest were not blamed
+        self.assertEqual([s for s in sleeps if s > 600], [])
+
     def test_a_benched_mirror_is_usable_again_after_its_cooldown(self):
         mirror = self.mirror(self.site(mirror_responder({})))
         for _ in range(3):
@@ -857,7 +910,9 @@ class CommandTests(ApiBase):
         self.assertEqual(code, 0)
         self.assertEqual(sorted(p.name for p in self.songs.iterdir()),
                          ['1 A1 - T1.osz', '2 A2 - T2.osz', '3 A3 - T3.osz'])
-        self.assertIn('F5 on song select', text)
+        self.assertNotIn('F5', text)
+        self.assertIn('3 .osz file(s) are waiting in Songs as downloaded', text)
+        self.assertIn('no osu! database was touched', text)
         self.assertIn('as osz files | 3 parallel | speed: no cap', text)
         requests = len(self.mirror_site.log)
         self.lines.clear()

@@ -34,6 +34,8 @@ from .database import load_beatmaps, load_collections
 UA = 'osu-tools/0.2 (+https://github.com/AAIT123/osu-tools)'
 OFFICIAL_BASE = 'https://osu.ppy.sh'
 HOUR = 3600
+SOFT_WAIT = 15   # a mirror busier than this many seconds is skipped while another is ready
+HARD_WAIT = 600  # if even the soonest mirror is further away than this, stop rather than sleep
 MAX_UNPACKED = 4 * 1024 ** 3
 MAX_MEMBERS = 10_000
 FOLDER_ID = re.compile(r'(\d+)(?: |$)')
@@ -102,6 +104,11 @@ class Limiter:
     def backoff(self, seconds):
         with self.lock:
             self.next = max(self.next, self.clock() + seconds)
+
+    def available_in(self):
+        """Seconds until a request could start now (0 when it can start at once)."""
+        with self.lock:
+            return max(0.0, self.next - self.clock())
 
 
 class Throttle:
@@ -705,16 +712,31 @@ class Run:
             return [self.o.official]
         return ([self.o.official] if self.o.sources == 'official-first' else []) + rotated
 
+    def ready_mirrors(self, item):
+        """Mirrors to try for this set, in rotation order. One that is backing off (after a 429) is
+        skipped while another is ready, instead of making a worker sleep out its Retry-After. If all
+        are busy, the soonest is used, unless even that is further off than HARD_WAIT."""
+        now = self.o.clock()
+        usable = [m for m in self.order(item)
+                  if m is not self.o.official and m.usable(now) and m.supports(self.o.video)]
+        waits = {id(m): m.limiter.available_in() for m in usable}
+        ready = [m for m in usable if waits[id(m)] <= SOFT_WAIT]
+        if not ready and usable:
+            soonest = min(usable, key=lambda m: waits[id(m)])
+            ready = [soonest] if waits[id(soonest)] <= HARD_WAIT else []
+        return ready
+
     def fetch(self, item):
         failures, tried = [], False
         archive = self.o.scratch / f"{item['id']}.osz"
+        ready = self.ready_mirrors(item)
         try:
             for source in self.order(item):
                 if source is self.o.official:
                     if source.disabled or not source.acquire(block=self.o.sources == 'official'):
                         continue
                     call = lambda s=source: s.download(item['id'], self.o.video, archive, throttle=self.o.throttle)  # noqa: E731
-                elif source.usable(self.o.clock()) and source.supports(self.o.video):
+                elif any(source is r for r in ready):
                     call = lambda s=source: download_via_mirror(s, item['id'], self.o.video, archive, throttle=self.o.throttle)  # noqa: E731
                 else:
                     continue
@@ -1078,11 +1100,19 @@ def main_fetch(argv=None, *, client=None, official_base=OFFICIAL_BASE, out=print
             out('\nInterrupted. Run again to continue; finished sets are skipped.')
             return 130
     out(f"\nDownloaded {summary['ok']}/{summary['attempted']} sets, {summary['bytes'] / 1e9:.2f} GB. "
-        f'Open osu! to import them' + (' (F5 on song select if it does not start by itself).' if args.install_as == 'osz' else '.'))
+        + _next_step(songs, args.install_as))
     if summary['stopped']:
         out(f"Stopped early: {summary['stopped']}. Nothing was marked failed for that; run again later.")
         return 2
     return 0
+
+
+def _next_step(songs, install_as):
+    if install_as != 'osz':
+        return 'Open osu! to import them.'
+    waiting = sum(1 for entry in songs.glob('*.osz') if entry.is_file())
+    return (f'{waiting} .osz file(s) are waiting in Songs as downloaded; osu! imports them when it starts '
+            'and removes them. Nothing was unpacked and no osu! database was touched.')
 
 
 def _install_name(osu_root):

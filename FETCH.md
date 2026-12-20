@@ -19,7 +19,11 @@ filling (`Target: ... (install: big)`), so check that before a long job.
 ## How the sets reach osu!
 By default (`--install-as osz`) each download is verified and then placed in `Songs` as `ID Artist - Title.osz`. osu!'s
 own documentation says to put `.osz` files in the `Songs` folder (or drag them onto the window): the game imports them
-and deletes the archives, and F5 on the song-select screen reprocesses if it does not start by itself. Verification
+and deletes the archives. The files this tool leaves in `Songs` are the downloaded archives themselves, never folders
+(a file manager that can browse archives may *show* them as folders). `osu fetch` only reads `osu!.db` and
+`collection.db` and never touches `scores.db`. If a set does not show up, think before pressing F5: it rescans the
+whole `Songs` folder, and this author has not verified what that does to local scores, so run `osu backup` first.
+Verification
 reads every member of the archive, because an `.osz` osu! cannot import can leave its import screen stuck. Archives not
 yet imported count as already wanted, so a second run does not download them again. `--install-as folder` unpacks them
 into folders instead (paths are sanitised); osu! picks those up on its next scan.
@@ -58,7 +62,11 @@ The API needs the same credentials as `osu profile` (`OSU_API_CLIENT_ID` / `OSU_
 * **`official-first`**: official while its limits allow, mirrors otherwise.
 
 ## Parallelism, speed and rate limits
-* **Parallel**: `--workers` downloads at once (default 3), spread across the mirrors. Each mirror gets at least
+* **Parallel**: `--workers` downloads at once (default 3). Each set's first choice is mirror number
+  `set id mod number of mirrors`, so load spreads evenly; if that mirror fails or lacks the set, the next one in order is
+  tried. A mirror that answered 429 is skipped while another is ready, instead of making a worker wait out its
+  `Retry-After` (if every mirror is busy it waits for the soonest, and stops cleanly if even that is over ten minutes
+  away, without blaming any set). Each mirror gets at least
   `--delay` seconds (default 1.5) between requests, a 429 makes it back off by its `Retry-After`, and a mirror that
   keeps failing is benched for 30 minutes. That keeps you well-behaved; it cannot promise a mirror never limits you.
 * **Bandwidth**: not capped by default, so a big run can fill your connection and lag online play. `--max-mbps N` caps
